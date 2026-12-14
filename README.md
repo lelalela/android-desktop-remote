@@ -164,25 +164,40 @@ pip install pyinstaller
 uv tool install pyinstaller
 ```
 
-### 2. 폴더형(`--onedir`) 빌드 (권장 — 빠른 시작 및 프리셋 수정 용이)
+### 2. Linux 빌드 (폴더형 `--onedir` 권장 / 단일 파일 `--onefile`)
 ```bash
+# 폴더형 (dist/phone-remote/phone-remote)
 pyinstaller --noconsole --onedir \
   --name phone-remote \
   --icon phone-remote.svg \
   --add-data "presets.json:." \
   app.py
-```
-빌드 완료 후 `dist/phone-remote/phone-remote`를 실행하면 됩니다. (`presets.json`은 `dist/phone-remote/_internal/presets.json`에 포함됩니다.)
 
-### 3. 단일 파일(`--onefile`) 빌드
-```bash
+# 단일 파일 (dist/phone-remote)
 pyinstaller --noconsole --onefile \
   --name phone-remote \
   --icon phone-remote.svg \
   --add-data "presets.json:." \
   app.py
 ```
-빌드 완료 후 `dist/phone-remote` 단일 파일이 생성됩니다.
+
+### 3. Windows 빌드 (`.exe`)
+PyInstaller는 크로스 컴파일을 지원하지 않으므로 Windows PC(PowerShell)에서 직접 빌드합니다.  
+Windows GUI 앱 실행 시 백그라운드 `adb`/`agent-device` 호출에서 콘솔 창이 깜빡이지 않도록 `CREATE_NO_WINDOW`가 자동 적용됩니다.
+
+```powershell
+# 1) Windows 필수 도구 설치 (Node.js, Python, Android Platform Tools 설치 후)
+pip install PyQt6 pyinstaller
+npm install -g agent-device
+
+# 2) 폴더형 빌드 (권장: dist\phone-remote\phone-remote.exe)
+pyinstaller --noconsole --onedir --name phone-remote --add-data "presets.json;." app.py
+
+# 또는 단일 파일 빌드 (dist\phone-remote.exe)
+pyinstaller --noconsole --onefile --name phone-remote --add-data "presets.json;." app.py
+```
+
+> **팁**: 빌드된 실행파일(`phone-remote` / `phone-remote.exe`)과 같은 폴더에 `presets.json`을 두면 번들 내부 설정보다 외부 `presets.json`을 우선 읽어 바로 커스터마이징할 수 있습니다.
 
 ---
 

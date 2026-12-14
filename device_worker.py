@@ -7,6 +7,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -44,8 +45,22 @@ class RemoteAction:
     args: tuple[str, ...]
 
 
+def subprocess_creation_flags(platform: str | None = None) -> int:
+    """Return CREATE_NO_WINDOW on Windows to prevent console window flashing."""
+    if (platform or sys.platform) == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return 0
+
+
+def prepare_subprocess_argv(argv: list[str], platform: str | None = None) -> list[str]:
+    """Wrap Windows .cmd/.bat shims via cmd.exe /c without using shell=True."""
+    if (platform or sys.platform) == "win32" and argv and argv[0].lower().endswith((".cmd", ".bat")):
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", *argv]
+    return argv
+
+
 def resolve_agent_device_bin() -> str | None:
-    """Find the agent-device executable across env, PATH, and nvm installations."""
+    """Find the agent-device executable across env, PATH, npm (Windows), and nvm."""
     env_bin = os.environ.get("AGENT_DEVICE_BIN")
     if env_bin and Path(env_bin).is_file():
         return env_bin
@@ -53,6 +68,15 @@ def resolve_agent_device_bin() -> str | None:
     found = shutil.which("agent-device")
     if found:
         return found
+
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            npm_dir = Path(appdata) / "npm"
+            for name in ("agent-device.cmd", "agent-device.exe", "agent-device"):
+                candidate = npm_dir / name
+                if candidate.is_file():
+                    return str(candidate)
 
     nvm_dir = Path.home() / ".nvm" / "versions" / "node"
     if nvm_dir.is_dir():
@@ -209,11 +233,12 @@ class CommandQueueWorker(QThread):
 
         try:
             proc = subprocess.run(
-                [bin_path, "devices", "--json"],
+                prepare_subprocess_argv([bin_path, "devices", "--json"]),
                 capture_output=True,
                 text=True,
                 timeout=self._timeout_sec,
                 env=_subprocess_env(bin_path),
+                creationflags=subprocess_creation_flags(),
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -241,13 +266,14 @@ class CommandQueueWorker(QThread):
 
         self.command_started.emit(action.label)
         try:
-            argv = build_command(bin_path, action, device)
+            argv = prepare_subprocess_argv(build_command(bin_path, action, device))
             proc = subprocess.run(
                 argv,
                 capture_output=True,
                 text=True,
                 timeout=self._timeout_sec,
                 env=_subprocess_env(bin_path),
+                creationflags=subprocess_creation_flags(),
                 check=False,
             )
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:

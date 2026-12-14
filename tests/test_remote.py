@@ -13,9 +13,17 @@ from device_worker import (
     _subprocess_env,
     build_command,
     parse_devices_json,
+    prepare_subprocess_argv,
+    subprocess_creation_flags,
 )
 from media_monitor import parse_media_sessions
-from presets import DEFAULT_APPS, DEFAULT_SWIPES, DEFAULT_TAP_CENTER, load_presets
+from presets import (
+    DEFAULT_APPS,
+    DEFAULT_SWIPES,
+    DEFAULT_TAP_CENTER,
+    load_presets,
+    resolve_presets_path,
+)
 from ui_widget import should_scroll_text
 
 
@@ -179,6 +187,15 @@ class DeviceWorkerTests(unittest.TestCase):
             env = _subprocess_env(str(link_bin))
             self.assertEqual(env["PATH"].split(":")[0], str(bin_dir))
 
+    def test_windows_cmd_wrapping_and_creation_flags(self) -> None:
+        cmd = [r"C:\Users\me\AppData\Roaming\npm\agent-device.cmd", "home", "--platform", "android"]
+        wrapped = prepare_subprocess_argv(cmd, platform="win32")
+        self.assertEqual(wrapped[1:], ["/c", *cmd])
+        self.assertEqual(prepare_subprocess_argv(cmd, platform="linux"), cmd)
+
+        self.assertEqual(subprocess_creation_flags(platform="linux"), 0)
+        self.assertNotEqual(subprocess_creation_flags(platform="win32"), 0)
+
 
 class PresetTests(unittest.TestCase):
     def test_load_project_presets(self) -> None:
@@ -201,6 +218,17 @@ class PresetTests(unittest.TestCase):
             presets = load_presets(bad)
         self.assertIsNotNone(presets.warning)
         self.assertEqual(presets.tap_center, DEFAULT_TAP_CENTER)
+
+    def test_frozen_prefers_external_presets_next_to_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist_dir = Path(tmp)
+            exe = dist_dir / "phone-remote.exe"
+            exe.write_text("", encoding="utf-8")
+            external = dist_dir / "presets.json"
+            external.write_text("{}", encoding="utf-8")
+
+            resolved = resolve_presets_path(None, frozen=True, executable=str(exe))
+            self.assertEqual(resolved, external)
 
 
 SAMPLE_DUMPSYS = """

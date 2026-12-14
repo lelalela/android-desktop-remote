@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from device_worker import DeviceInfo
+from device_worker import DeviceInfo, subprocess_creation_flags
 
 
 _PACKAGE_RE = re.compile(r"^\s*package=(\S+)")
@@ -110,10 +112,17 @@ def parse_media_sessions(raw: str) -> MediaTrack | None:
 
 
 def resolve_adb_bin() -> str | None:
-    """Locate adb binary on the system."""
+    """Locate adb binary across PATH, Windows Android SDK, and Linux standard path."""
     found = shutil.which("adb")
     if found:
         return found
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            sdk_adb = Path(local_app_data) / "Android" / "Sdk" / "platform-tools" / "adb.exe"
+            if sdk_adb.is_file():
+                return str(sdk_adb)
+        return None
     fallback = Path("/usr/bin/adb")
     return str(fallback) if fallback.is_file() else None
 
@@ -184,6 +193,7 @@ class MediaMonitorWorker(QThread):
                 capture_output=True,
                 text=True,
                 timeout=self._timeout_sec,
+                creationflags=subprocess_creation_flags(),
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired):

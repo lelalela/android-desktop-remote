@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple
@@ -51,9 +52,29 @@ def _parse_int_tuple(value: object, expected_len: int) -> Tuple[int, ...] | None
     return tuple(value)
 
 
+def resolve_presets_path(
+    explicit_path: Path | None = None,
+    *,
+    frozen: bool | None = None,
+    executable: str | None = None,
+) -> Path:
+    """Resolve presets.json, preferring an external file next to a frozen executable."""
+    if explicit_path is not None:
+        return explicit_path
+
+    is_frozen = getattr(sys, "frozen", False) if frozen is None else frozen
+    if is_frozen:
+        exe_path = executable or sys.executable
+        external = Path(exe_path).resolve().parent / "presets.json"
+        if external.is_file():
+            return external
+
+    return Path(__file__).resolve().parent / "presets.json"
+
+
 def load_presets(path: Path | None = None) -> RemotePresets:
     """Load remote presets from JSON, falling back to built-in defaults on error."""
-    target = path or (Path(__file__).resolve().parent / "presets.json")
+    target = resolve_presets_path(path)
     if not target.exists():
         return RemotePresets(
             apps=DEFAULT_APPS,
