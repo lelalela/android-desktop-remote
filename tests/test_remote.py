@@ -16,7 +16,11 @@ from device_worker import (
     prepare_subprocess_argv,
     subprocess_creation_flags,
 )
-from media_monitor import parse_media_sessions
+from media_monitor import (
+    is_youtube_media_button_active,
+    parse_media_sessions,
+    parse_youtube_snapshot_json,
+)
 from presets import (
     DEFAULT_APPS,
     DEFAULT_SWIPES,
@@ -294,6 +298,64 @@ class MediaMonitorTests(unittest.TestCase):
         sizes = [(b.width(), b.height()) for b in win._vol_buttons]
         self.assertEqual(len(set(sizes)), 1, f"Volume buttons differ in size: {sizes}")
         app.processEvents()
+
+    def test_youtube_media_button_detection(self) -> None:
+        dumpsys = "  Media button session is app.morphe.android.youtube/YouTube playerlib/186 (userId=0)"
+        self.assertTrue(is_youtube_media_button_active(dumpsys))
+
+        music_dumpsys = "  Media button session is app.morphe.android.apps.youtube.music/YouTube playerlib/54"
+        self.assertFalse(is_youtube_media_button_active(music_dumpsys))
+
+    def test_parse_youtube_shorts_snapshot_json(self) -> None:
+        snapshot = json.dumps(
+            {
+                "success": True,
+                "data": {
+                    "appBundleId": "app.morphe.android.youtube",
+                    "nodes": [
+                        {
+                            "identifier": "app.morphe.android.youtube:id/reel_recycler",
+                            "label": "",
+                            "rect": {"x": 0, "y": 94, "width": 1080, "height": 2030},
+                        },
+                        {
+                            "label": "화면 지우기",
+                            "rect": {"x": 936, "y": 1055},
+                        },
+                        {
+                            "label": "@겜담화A 채널로 이동",
+                            "rect": {"x": 36, "y": 1884},
+                        },
+                        {
+                            "label": "개발자에게 자유를 너무 많이 주면 생기는 일",
+                            "rect": {"x": 36, "y": 1974},
+                        },
+                        {
+                            "label": "다른 사용자 9.4천명과 함께 이 동영상에 좋아요 표시",
+                            "rect": {"x": 936, "y": 1304},
+                        },
+                    ],
+                },
+            }
+        )
+        track = parse_youtube_snapshot_json(snapshot)
+        self.assertIsNotNone(track)
+        assert track is not None
+        self.assertEqual(track.title, "개발자에게 자유를 너무 많이 주면 생기는 일")
+        self.assertEqual(track.artist, "@겜담화A")
+        self.assertEqual(track.display_text, "▶ 개발자에게 자유를 너무 많이 주면 생기는 일 — @겜담화A")
+
+    def test_parse_youtube_snapshot_returns_none_outside_shorts(self) -> None:
+        non_shorts = json.dumps(
+            {
+                "success": True,
+                "data": {
+                    "appBundleId": "app.morphe.android.youtube",
+                    "nodes": [{"identifier": "home_feed", "label": "홈"}],
+                },
+            }
+        )
+        self.assertIsNone(parse_youtube_snapshot_json(non_shorts))
 
 
 if __name__ == "__main__":

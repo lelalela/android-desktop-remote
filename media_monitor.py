@@ -2,24 +2,60 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from device_worker import DeviceInfo, subprocess_creation_flags
+from device_worker import (
+    DeviceInfo,
+    _subprocess_env,
+    prepare_subprocess_argv,
+    resolve_agent_device_bin,
+    subprocess_creation_flags,
+)
 
 
 _PACKAGE_RE = re.compile(r"^\s*package=(\S+)")
 _STATE_RE = re.compile(r"state=PlaybackState\s*\{state=([A-Z_]+)\(")
 _DESC_RE = re.compile(r"metadata:\s*size=\d+,\s*description=(.+)$")
 _SESSIONS_STACK_RE = re.compile(r"Sessions Stack\s*-\s*have\s+\d+\s+sessions:")
+_MEDIA_BUTTON_SESSION_RE = re.compile(r"Media button session is\s+(\S+)")
+_CHANNEL_KO_SUFFIX = "채널로 이동"
+_SHORTS_NOISE_PREFIXES = (
+    "화면 지우기",
+    "오프라인 저장",
+    "구독",
+    "좋아요",
+    "댓글",
+    "동영상 공유",
+    "공유",
+    "리믹스",
+    "저장",
+    "이 사운드를 사용하는",
+    "위로 이동",
+    "동영상 음소거",
+    "동영상 재생",
+    "동영상 일시정지",
+    "검색",
+    "추가 작업",
+    "Edge 패널",
+    "최근 앱",
+    "뒤로가기",
+    "홈",
+    "Shorts",
+    "알림",
+    "내 페이지",
+)
+_NUMERIC_LABEL_RE = re.compile(r"^[\d,.\s]+$")
 
 
 @dataclass(frozen=True)
@@ -111,6 +147,82 @@ def parse_media_sessions(raw: str) -> MediaTrack | None:
     )
 
 
+def is_youtube_media_button_active(raw: str) -> bool:
+    """Return True if dumpsys media_session reports a YouTube package as media button session."""
+    match = _MEDIA_BUTTON_SESSION_RE.search(raw)
+    return bool(match and "youtube" in match.group(1).lower() and "music" not in match.group(1).lower())
+
+
+def _is_shorts_noise_label(label: str) -> bool:
+    if not label or _NUMERIC_LABEL_RE.match(label):
+        return True
+    if _CHANNEL_KO_SUFFIX in label or "다른 사용자" in label:
+        return True
+    return any(label.startswith(prefix) for prefix in _SHORTS_NOISE_PREFIXES)
+
+
+def parse_youtube_snapshot_json(raw: str) -> MediaTrack | None:
+    """Extract Shorts video title and channel from `agent-device snapshot -i --json`."""
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or not payload.get("success"):
+        return None
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+
+    bundle_id = str(data.get("appBundleId") or data.get("appName") or "")
+    if "youtube" not in bundle_id.lower() or "music" in bundle_id.lower():
+        return None
+
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        return None
+
+    has_reel = any("reel_recycler" in str(n.get("identifier", "")) for n in nodes if isinstance(n, dict))
+    if not has_reel:
+        return None
+
+    channel = ""
+    channel_idx = -1
+    for idx, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            continue
+        label = str(node.get("label") or "").strip()
+        if label.endswith(_CHANNEL_KO_SUFFIX):
+            channel = label[: -len(_CHANNEL_KO_SUFFIX)].strip()
+            channel_idx = idx
+            break
+
+    if channel_idx < 0:
+        return None
+
+    for node in nodes[channel_idx + 1 :]:
+        if not isinstance(node, dict):
+            continue
+        label = str(node.get("label") or node.get("text") or "").strip()
+        if _is_shorts_noise_label(label):
+            continue
+        rect = node.get("rect")
+        if isinstance(rect, dict):
+            x = rect.get("x", 0)
+            y = rect.get("y", 0)
+            if isinstance(x, (int, float)) and x >= 600:
+                continue
+            if isinstance(y, (int, float)) and y >= 2100:
+                continue
+        return MediaTrack(
+            package=bundle_id,
+            state="PLAYING",
+            title=label,
+            artist=channel,
+        )
+    return None
+
+
 def resolve_adb_bin() -> str | None:
     """Locate adb binary across PATH, Windows Android SDK, and Linux standard path."""
     found = shutil.which("adb")
@@ -132,20 +244,33 @@ class MediaMonitorWorker(QThread):
 
     media_updated = pyqtSignal(object)
 
-    def __init__(self, interval_sec: float = 2.5, timeout_sec: float = 3.0) -> None:
+    def __init__(
+        self,
+        interval_sec: float = 2.5,
+        timeout_sec: float = 3.0,
+        snapshot_cooldown_sec: float = 5.0,
+    ) -> None:
         super().__init__()
         self._interval_sec = interval_sec
         self._timeout_sec = timeout_sec
+        self._snapshot_cooldown_sec = snapshot_cooldown_sec
         self._lock = threading.Lock()
         self._device: DeviceInfo | None = None
         self._polling_enabled = True
         self._stop_flag = False
+        self._force_snapshot = False
+        self._last_snapshot_at = 0.0
+        self._cached_shorts_track: MediaTrack | None = None
         self._wake_event = threading.Event()
 
     def set_device(self, device: DeviceInfo | None) -> None:
         """Update target device and wake worker for immediate refresh."""
         with self._lock:
+            if device != self._device:
+                self._cached_shorts_track = None
+                self._last_snapshot_at = 0.0
             self._device = device
+            self._force_snapshot = True
         self._wake_event.set()
 
     def set_polling_enabled(self, enabled: bool) -> None:
@@ -157,6 +282,8 @@ class MediaMonitorWorker(QThread):
 
     def trigger_refresh(self) -> None:
         """Request an immediate out-of-cycle metadata poll."""
+        with self._lock:
+            self._force_snapshot = True
         self._wake_event.set()
 
     def stop(self) -> None:
@@ -201,4 +328,62 @@ class MediaMonitorWorker(QThread):
 
         if proc.returncode != 0:
             return None
-        return parse_media_sessions(proc.stdout)
+
+        track = parse_media_sessions(proc.stdout)
+        if track and track.state == "PLAYING":
+            self._cached_shorts_track = None
+            return track
+
+        if is_youtube_media_button_active(proc.stdout):
+            shorts_track = self._poll_youtube_shorts(device)
+            if shorts_track is not None:
+                return shorts_track
+
+        self._cached_shorts_track = None
+        return track
+
+    def _poll_youtube_shorts(self, device: DeviceInfo) -> MediaTrack | None:
+        with self._lock:
+            force = self._force_snapshot
+            self._force_snapshot = False
+
+        now = time.monotonic()
+        if not force and (now - self._last_snapshot_at) < self._snapshot_cooldown_sec:
+            return self._cached_shorts_track
+
+        bin_path = resolve_agent_device_bin()
+        if not bin_path:
+            return self._cached_shorts_track
+
+        self._last_snapshot_at = now
+        try:
+            argv = prepare_subprocess_argv(
+                [
+                    bin_path,
+                    "snapshot",
+                    "-i",
+                    "--json",
+                    "--platform",
+                    device.platform,
+                    "--serial",
+                    device.id,
+                ]
+            )
+            snap = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=max(self._timeout_sec, 4.0),
+                env=_subprocess_env(bin_path),
+                creationflags=subprocess_creation_flags(),
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return self._cached_shorts_track
+
+        if snap.returncode != 0:
+            return self._cached_shorts_track
+
+        parsed = parse_youtube_snapshot_json(snap.stdout)
+        self._cached_shorts_track = parsed
+        return parsed
