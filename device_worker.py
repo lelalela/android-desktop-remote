@@ -1,0 +1,263 @@
+"""Asynchronous agent-device CLI runner, device discovery, and command builders."""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from PyQt6.QtCore import QThread, pyqtSignal
+
+
+ActionKind = Literal["hardware", "nav", "swipe", "tap", "open"]
+
+
+@dataclass(frozen=True)
+class DeviceInfo:
+    """Device entry returned by `agent-device devices --json`."""
+
+    id: str
+    name: str
+    platform: str
+    kind: str
+    booted: bool
+    model: str = ""
+    os_version: str = ""
+
+    @property
+    def display_label(self) -> str:
+        state = "연결됨" if self.booted else "꺼짐"
+        return f"{self.name} ({self.id}) [{state}]"
+
+
+@dataclass(frozen=True)
+class RemoteAction:
+    """Typed UI action queued for execution against a target device."""
+
+    kind: ActionKind
+    label: str
+    args: tuple[str, ...]
+
+
+def resolve_agent_device_bin() -> str | None:
+    """Find the agent-device executable across env, PATH, and nvm installations."""
+    env_bin = os.environ.get("AGENT_DEVICE_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+
+    found = shutil.which("agent-device")
+    if found:
+        return found
+
+    nvm_dir = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        candidates = sorted(nvm_dir.glob("*/bin/agent-device"), reverse=True)
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def _subprocess_env(bin_path: str) -> dict[str, str]:
+    env = os.environ.copy()
+    # Keep symlink's own directory (e.g. ~/.nvm/.../bin) so shebang `env node` finds node.
+    bin_dir = str(Path(bin_path).parent)
+    current_path = env.get("PATH", "")
+    if bin_dir not in current_path.split(os.pathsep):
+        env["PATH"] = f"{bin_dir}{os.pathsep}{current_path}" if current_path else bin_dir
+    return env
+
+
+def parse_devices_json(raw: str) -> list[DeviceInfo]:
+    """Parse `agent-device devices --json` stdout, sorting booted devices first."""
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or not payload.get("success"):
+        raise ValueError("devices --json 응답이 올바르지 않음")
+
+    data = payload.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
+        raise ValueError("devices 목록 필드가 없음")
+
+    devices: list[DeviceInfo] = []
+    for item in data["devices"]:
+        if not isinstance(item, dict):
+            continue
+        dev_id = item.get("id")
+        name = item.get("name")
+        platform = item.get("platform")
+        if not isinstance(dev_id, str) or not isinstance(name, str) or not isinstance(platform, str):
+            continue
+        devices.append(
+            DeviceInfo(
+                id=dev_id,
+                name=name,
+                platform=platform,
+                kind=str(item.get("kind") or "device"),
+                booted=bool(item.get("booted", False)),
+                model=str(item.get("model") or ""),
+                os_version=str(item.get("osVersion") or ""),
+            )
+        )
+
+    devices.sort(key=lambda d: (not d.booted, d.kind != "device", d.name))
+    return devices
+
+
+def _target_flags(device: DeviceInfo) -> list[str]:
+    flags = ["--platform", device.platform]
+    if device.platform in {"ios", "apple", "macos"}:
+        flags.extend(["--udid", device.id])
+    else:
+        flags.extend(["--serial", device.id])
+    return flags
+
+
+def build_command(bin_path: str, action: RemoteAction, device: DeviceInfo) -> list[str]:
+    """Build an argv list for a single remote control action."""
+    target = _target_flags(device)
+
+    if action.kind == "hardware":
+        if len(action.args) != 1:
+            raise ValueError("hardware action expects 1 key name")
+        return [bin_path, "hardware-button", action.args[0], *target]
+
+    if action.kind == "nav":
+        if len(action.args) != 1 or action.args[0] not in {"back", "home", "app-switcher"}:
+            raise ValueError(f"unsupported nav action: {action.args}")
+        return [bin_path, action.args[0], *target]
+
+    if action.kind == "swipe":
+        if len(action.args) != 4:
+            raise ValueError("swipe action expects 4 coordinates")
+        return [
+            bin_path,
+            "swipe",
+            *action.args,
+            "--no-post-gesture-stabilization",
+            *target,
+        ]
+
+    if action.kind == "tap":
+        if len(action.args) != 2:
+            raise ValueError("tap action expects 2 coordinates")
+        return [bin_path, "press", *action.args, *target]
+
+    if action.kind == "open":
+        if len(action.args) != 1:
+            raise ValueError("open action expects 1 package/app id")
+        return [bin_path, "open", action.args[0], *target]
+
+    raise ValueError(f"unknown action kind: {action.kind}")
+
+
+class _RefreshRequest:
+    pass
+
+
+class _StopRequest:
+    pass
+
+
+class CommandQueueWorker(QThread):
+    """Serial background worker executing device discovery and remote actions."""
+
+    devices_loaded = pyqtSignal(list, str)
+    command_started = pyqtSignal(str)
+    command_finished = pyqtSignal(bool, str)
+
+    def __init__(self, timeout_sec: float = 10.0) -> None:
+        super().__init__()
+        self._timeout_sec = timeout_sec
+        self._queue: queue.Queue[tuple[RemoteAction, DeviceInfo] | _RefreshRequest | _StopRequest] = (
+            queue.Queue()
+        )
+
+    def enqueue_refresh(self) -> None:
+        """Queue a device discovery refresh."""
+        self._queue.put(_RefreshRequest())
+
+    def enqueue_action(self, action: RemoteAction, device: DeviceInfo) -> None:
+        """Queue a remote control action for the selected device."""
+        self._queue.put((action, device))
+
+    def stop(self) -> None:
+        """Request graceful worker thread shutdown."""
+        self._queue.put(_StopRequest())
+        self.wait(2000)
+
+    def run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if isinstance(item, _StopRequest):
+                return
+            if isinstance(item, _RefreshRequest):
+                self._handle_refresh()
+            else:
+                action, device = item
+                self._handle_action(action, device)
+
+    def _handle_refresh(self) -> None:
+        bin_path = resolve_agent_device_bin()
+        if not bin_path:
+            self.devices_loaded.emit([], "agent-device 실행 파일을 찾지 못함")
+            return
+
+        try:
+            proc = subprocess.run(
+                [bin_path, "devices", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=self._timeout_sec,
+                env=_subprocess_env(bin_path),
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.devices_loaded.emit([], f"기기 조회 실패: {exc}")
+            return
+
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1]
+            self.devices_loaded.emit([], f"기기 조회 오류: {err}")
+            return
+
+        try:
+            devices = parse_devices_json(proc.stdout)
+        except (json.JSONDecodeError, ValueError) as exc:
+            self.devices_loaded.emit([], f"기기 응답 파싱 실패: {exc}")
+            return
+
+        self.devices_loaded.emit(devices, "")
+
+    def _handle_action(self, action: RemoteAction, device: DeviceInfo) -> None:
+        bin_path = resolve_agent_device_bin()
+        if not bin_path:
+            self.command_finished.emit(False, "agent-device 실행 파일을 찾지 못함")
+            return
+
+        self.command_started.emit(action.label)
+        try:
+            argv = build_command(bin_path, action, device)
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=self._timeout_sec,
+                env=_subprocess_env(bin_path),
+                check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            self.command_finished.emit(False, f"{action.label} 실패: {exc}")
+            return
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()
+            msg = detail[0] if detail else f"exit {proc.returncode}"
+            self.command_finished.emit(False, f"{action.label} 오류: {msg}")
+            return
+
+        self.command_finished.emit(True, f"완료: {action.label}")

@@ -1,0 +1,259 @@
+"""Unit tests for device parsing, command builders, and preset loading."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from device_worker import (
+    DeviceInfo,
+    RemoteAction,
+    _subprocess_env,
+    build_command,
+    parse_devices_json,
+)
+from media_monitor import parse_media_sessions
+from presets import DEFAULT_APPS, DEFAULT_SWIPES, DEFAULT_TAP_CENTER, load_presets
+from ui_widget import should_scroll_text
+
+
+SAMPLE_DEVICES_JSON = json.dumps(
+    {
+        "success": True,
+        "data": {
+            "devices": [
+                {
+                    "platform": "android",
+                    "id": "Pixel_API_35",
+                    "name": "Pixel_API_35",
+                    "kind": "emulator",
+                    "booted": False,
+                },
+                {
+                    "platform": "android",
+                    "id": "172.30.1.98:34215",
+                    "name": "SM S916N",
+                    "kind": "device",
+                    "model": "SM-S916N",
+                    "osVersion": "16",
+                    "booted": True,
+                },
+            ]
+        },
+    }
+)
+
+
+class DeviceWorkerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.android_dev = DeviceInfo(
+            id="172.30.1.98:34215",
+            name="SM S916N",
+            platform="android",
+            kind="device",
+            booted=True,
+        )
+        self.ios_dev = DeviceInfo(
+            id="00008110-00123456",
+            name="iPhone",
+            platform="ios",
+            kind="device",
+            booted=True,
+        )
+
+    def test_parse_devices_sorts_booted_device_first(self) -> None:
+        devices = parse_devices_json(SAMPLE_DEVICES_JSON)
+        self.assertEqual(len(devices), 2)
+        self.assertEqual(devices[0].id, "172.30.1.98:34215")
+        self.assertTrue(devices[0].booted)
+        self.assertFalse(devices[1].booted)
+
+    def test_parse_devices_rejects_unsuccessful_payload(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_devices_json('{"success": false}')
+
+    def test_build_hardware_command(self) -> None:
+        cmd = build_command(
+            "/usr/bin/agent-device",
+            RemoteAction("hardware", "재생", ("media-play-pause",)),
+            self.android_dev,
+        )
+        self.assertEqual(
+            cmd,
+            [
+                "/usr/bin/agent-device",
+                "hardware-button",
+                "media-play-pause",
+                "--platform",
+                "android",
+                "--serial",
+                "172.30.1.98:34215",
+            ],
+        )
+
+    def test_build_nav_and_open_commands(self) -> None:
+        nav = build_command(
+            "agent-device",
+            RemoteAction("nav", "홈", ("home",)),
+            self.android_dev,
+        )
+        self.assertEqual(
+            nav,
+            ["agent-device", "home", "--platform", "android", "--serial", "172.30.1.98:34215"],
+        )
+
+        open_cmd = build_command(
+            "agent-device",
+            RemoteAction("open", "YouTube", ("app.morphe.android.youtube",)),
+            self.ios_dev,
+        )
+        self.assertEqual(
+            open_cmd,
+            [
+                "agent-device",
+                "open",
+                "app.morphe.android.youtube",
+                "--platform",
+                "ios",
+                "--udid",
+                "00008110-00123456",
+            ],
+        )
+
+    def test_build_swipe_and_tap_commands(self) -> None:
+        swipe = build_command(
+            "agent-device",
+            RemoteAction("swipe", "위", ("540", "1600", "540", "500")),
+            self.android_dev,
+        )
+        self.assertEqual(
+            swipe,
+            [
+                "agent-device",
+                "swipe",
+                "540",
+                "1600",
+                "540",
+                "500",
+                "--no-post-gesture-stabilization",
+                "--platform",
+                "android",
+                "--serial",
+                "172.30.1.98:34215",
+            ],
+        )
+
+        tap = build_command(
+            "agent-device",
+            RemoteAction("tap", "탭", ("540", "1109")),
+            self.android_dev,
+        )
+        self.assertEqual(
+            tap,
+            [
+                "agent-device",
+                "press",
+                "540",
+                "1109",
+                "--platform",
+                "android",
+                "--serial",
+                "172.30.1.98:34215",
+            ],
+        )
+
+    def test_subprocess_env_preserves_symlink_bin_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "nvm" / "bin"
+            target_dir = root / "lib" / "pkg"
+            bin_dir.mkdir(parents=True)
+            target_dir.mkdir(parents=True)
+            real_bin = target_dir / "cli.js"
+            real_bin.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+            link_bin = bin_dir / "agent-device"
+            link_bin.symlink_to(real_bin)
+
+            env = _subprocess_env(str(link_bin))
+            self.assertEqual(env["PATH"].split(":")[0], str(bin_dir))
+
+
+class PresetTests(unittest.TestCase):
+    def test_load_project_presets(self) -> None:
+        presets = load_presets(Path(__file__).resolve().parent.parent / "presets.json")
+        self.assertIsNone(presets.warning)
+        self.assertEqual(presets.apps[0].package, "app.morphe.android.youtube")
+        self.assertEqual(presets.tap_center, (540, 1109))
+
+    def test_missing_file_falls_back_to_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            presets = load_presets(Path(tmp) / "missing.json")
+        self.assertIsNotNone(presets.warning)
+        self.assertEqual(presets.apps, DEFAULT_APPS)
+        self.assertEqual(presets.swipes, DEFAULT_SWIPES)
+
+    def test_corrupted_json_falls_back_to_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "presets.json"
+            bad.write_text("{not valid json", encoding="utf-8")
+            presets = load_presets(bad)
+        self.assertIsNotNone(presets.warning)
+        self.assertEqual(presets.tap_center, DEFAULT_TAP_CENTER)
+
+
+SAMPLE_DUMPSYS = """
+    package=com.android.server.telecom
+    state=null
+    metadata: null
+  Sessions Stack - have 2 sessions:
+    YouTube playerlib app.morphe.android.apps.youtube.music/YouTube playerlib/54 (userId=0)
+      package=app.morphe.android.apps.youtube.music
+      state=PlaybackState {state=PLAYING(3), position=0}
+      metadata: size=9, description=ONE MORE TIME, ALLDAY PROJECT, ONE MORE TIME
+    YouTube playerlib app.morphe.android.youtube/YouTube playerlib/186 (userId=0)
+      package=app.morphe.android.youtube
+      state=PlaybackState {state=STOPPED(1), position=0}
+      metadata: size=6, description=null, null, null
+"""
+
+
+class MediaMonitorTests(unittest.TestCase):
+    def test_prefers_playing_session_over_stopped(self) -> None:
+        track = parse_media_sessions(SAMPLE_DUMPSYS)
+        self.assertIsNotNone(track)
+        assert track is not None
+        self.assertEqual(track.package, "app.morphe.android.apps.youtube.music")
+        self.assertEqual(track.state, "PLAYING")
+        self.assertEqual(track.title, "ONE MORE TIME")
+        self.assertEqual(track.artist, "ALLDAY PROJECT")
+        self.assertEqual(track.display_text, "▶ ONE MORE TIME — ALLDAY PROJECT")
+
+    def test_returns_paused_when_nothing_playing(self) -> None:
+        paused_dump = SAMPLE_DUMPSYS.replace("state=PLAYING(3)", "state=PAUSED(2)")
+        track = parse_media_sessions(paused_dump)
+        self.assertIsNotNone(track)
+        assert track is not None
+        self.assertEqual(track.state, "PAUSED")
+        self.assertTrue(track.display_text.startswith("⏸ "))
+
+    def test_returns_none_when_no_metadata(self) -> None:
+        empty_dump = """
+  Sessions Stack - have 1 sessions:
+    YouTube playerlib app.morphe.android.youtube/1 (userId=0)
+      package=app.morphe.android.youtube
+      state=PlaybackState {state=STOPPED(1), position=0}
+      metadata: size=6, description=null, null, null
+"""
+        self.assertIsNone(parse_media_sessions(empty_dump))
+
+    def test_marquee_scroll_threshold(self) -> None:
+        self.assertFalse(should_scroll_text(180, 232))
+        self.assertFalse(should_scroll_text(232, 232))
+        self.assertTrue(should_scroll_text(233, 232))
+        self.assertFalse(should_scroll_text(100, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,23 @@
+{
+  "apps": [
+    {
+      "label": "YouTube",
+      "package": "app.morphe.android.youtube"
+    },
+    {
+      "label": "YT Music",
+      "package": "app.morphe.android.apps.youtube.music"
+    },
+    {
+      "label": "계산기",
+      "package": "com.sec.android.app.popupcalculator"
+    }
+  ],
+  "tap_center": [540, 1109],
+  "swipes": {
+    "up": [540, 1600, 540, 500],
+    "down": [540, 600, 540, 1650],
+    "left": [850, 1170, 230, 1170],
+    "right": [230, 1170, 850, 1170]
+  }
+}
