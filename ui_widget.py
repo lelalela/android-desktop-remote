@@ -277,13 +277,22 @@ class RemoteWindow(QWidget):
         tooltip: str = "",
     ) -> QPushButton:
         btn = QPushButton(text)
-        btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        btn.setFixedHeight(32)
         if object_name:
             btn.setObjectName(object_name)
         if tooltip:
             btn.setToolTip(tooltip)
         btn.clicked.connect(lambda _checked=False, a=action: self.dispatch(a))
         return btn
+
+    @staticmethod
+    def _equal_row(buttons: list[QPushButton]) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        for btn in buttons:
+            row.addWidget(btn, 1)
+        return row
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -320,36 +329,26 @@ class RemoteWindow(QWidget):
         media_title.setObjectName("SectionTitle")
         root.addWidget(media_title)
 
-        media_row = QHBoxLayout()
-        media_row.setSpacing(4)
-        media_row.addWidget(
-            self._make_btn("⏮", RemoteAction("hardware", "이전", ("media-previous",)), tooltip="이전 트랙")
-        )
-        media_row.addWidget(
-            self._make_btn(
-                "⏯",
-                RemoteAction("hardware", "재생/일시정지", ("media-play-pause",)),
-                object_name="PrimaryBtn",
-                tooltip="재생 / 일시정지",
-            )
-        )
-        media_row.addWidget(
-            self._make_btn("⏭", RemoteAction("hardware", "다음", ("media-next",)), tooltip="다음 트랙")
+        media_row = self._equal_row(
+            [
+                self._make_btn("⏮", RemoteAction("hardware", "이전", ("media-previous",)), tooltip="이전 트랙"),
+                self._make_btn(
+                    "⏯",
+                    RemoteAction("hardware", "재생/일시정지", ("media-play-pause",)),
+                    object_name="PrimaryBtn",
+                    tooltip="재생 / 일시정지",
+                ),
+                self._make_btn("⏭", RemoteAction("hardware", "다음", ("media-next",)), tooltip="다음 트랙"),
+            ]
         )
         root.addLayout(media_row)
 
-        vol_row = QHBoxLayout()
-        vol_row.setSpacing(4)
-        vol_row.addWidget(
-            self._make_btn("🔉 -", RemoteAction("hardware", "볼륨-", ("volume-down",)), tooltip="볼륨 줄이기")
-        )
-        vol_row.addWidget(
-            self._make_btn("🔇", RemoteAction("hardware", "음소거", ("mute",)), tooltip="음소거 토글")
-        )
-        vol_row.addWidget(
-            self._make_btn("🔊 +", RemoteAction("hardware", "볼륨+", ("volume-up",)), tooltip="볼륨 키우기")
-        )
-        root.addLayout(vol_row)
+        self._vol_buttons = [
+            self._make_btn("🔉 -", RemoteAction("hardware", "볼륨-", ("volume-down",)), tooltip="볼륨 줄이기"),
+            self._make_btn("🔇", RemoteAction("hardware", "음소거", ("mute",)), tooltip="음소거 토글"),
+            self._make_btn("🔊 +", RemoteAction("hardware", "볼륨+", ("volume-up",)), tooltip="볼륨 키우기"),
+        ]
+        root.addLayout(self._equal_row(self._vol_buttons))
 
         # Swipe D-pad
         swipe_title = QLabel("스와이프 / 터치")
@@ -358,6 +357,8 @@ class RemoteWindow(QWidget):
 
         dpad = QGridLayout()
         dpad.setSpacing(4)
+        for col in range(3):
+            dpad.setColumnStretch(col, 1)
         swipes = self._presets.swipes
         cx, cy = self._presets.tap_center
         dpad.addWidget(
@@ -385,12 +386,12 @@ class RemoteWindow(QWidget):
         root.addLayout(dpad)
 
         # System navigation
-        nav_row = QHBoxLayout()
-        nav_row.setSpacing(4)
-        nav_row.addWidget(self._make_btn("◁ 뒤로", RemoteAction("nav", "뒤로가기", ("back",))))
-        nav_row.addWidget(self._make_btn("○ 홈", RemoteAction("nav", "홈", ("home",))))
-        nav_row.addWidget(
-            self._make_btn("▢ 최근", RemoteAction("nav", "최근 앱", ("app-switcher",)))
+        nav_row = self._equal_row(
+            [
+                self._make_btn("◁ 뒤로", RemoteAction("nav", "뒤로가기", ("back",))),
+                self._make_btn("○ 홈", RemoteAction("nav", "홈", ("home",))),
+                self._make_btn("▢ 최근", RemoteAction("nav", "최근 앱", ("app-switcher",))),
+            ]
         )
         root.addLayout(nav_row)
 
@@ -401,6 +402,8 @@ class RemoteWindow(QWidget):
 
         app_grid = QGridLayout()
         app_grid.setSpacing(4)
+        for col in range(3):
+            app_grid.setColumnStretch(col, 1)
         for idx, app_preset in enumerate(self._presets.apps):
             btn = self._make_btn(
                 app_preset.label,

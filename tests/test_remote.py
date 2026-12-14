@@ -282,6 +282,19 @@ class MediaMonitorTests(unittest.TestCase):
         self.assertTrue(should_scroll_text(233, 232))
         self.assertFalse(should_scroll_text(100, 0))
 
+    def test_volume_buttons_have_uniform_size(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from device_worker import CommandQueueWorker
+        from ui_widget import RemoteWindow, create_remote_icon
+
+        app = QApplication.instance() or QApplication([])
+        worker = CommandQueueWorker()
+        win = RemoteWindow(worker=worker, presets=load_presets(), icon=create_remote_icon())
+        win.layout().activate()
+        sizes = [(b.width(), b.height()) for b in win._vol_buttons]
+        self.assertEqual(len(set(sizes)), 1, f"Volume buttons differ in size: {sizes}")
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
