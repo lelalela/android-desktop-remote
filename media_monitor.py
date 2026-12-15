@@ -17,9 +17,8 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from device_worker import (
     DeviceInfo,
-    _subprocess_env,
-    prepare_subprocess_argv,
     resolve_agent_device_bin,
+    run_agent_command,
     subprocess_creation_flags,
 )
 
@@ -357,26 +356,22 @@ class MediaMonitorWorker(QThread):
 
         self._last_snapshot_at = now
         try:
-            argv = prepare_subprocess_argv(
-                [
-                    bin_path,
-                    "snapshot",
-                    "-i",
-                    "--json",
-                    "--platform",
-                    device.platform,
-                    "--serial",
-                    device.id,
-                ]
-            )
-            snap = subprocess.run(
+            argv = [
+                bin_path,
+                "snapshot",
+                "-i",
+                "--json",
+                "--platform",
+                device.platform,
+                "--serial",
+                device.id,
+            ]
+            snap = run_agent_command(
+                bin_path,
                 argv,
-                capture_output=True,
-                text=True,
-                timeout=max(self._timeout_sec, 4.0),
-                env=_subprocess_env(bin_path),
-                creationflags=subprocess_creation_flags(),
-                check=False,
+                device,
+                max(self._timeout_sec, 4.0),
+                allow_session_recovery=True,
             )
         except (OSError, subprocess.TimeoutExpired):
             return self._cached_shorts_track

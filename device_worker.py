@@ -141,6 +141,65 @@ def _target_flags(device: DeviceInfo) -> list[str]:
     return flags
 
 
+def build_ensure_session_command(bin_path: str, device: DeviceInfo) -> list[str]:
+    """Build target-only `open` command to initialize a session without switching apps."""
+    return [bin_path, "open", *_target_flags(device)]
+
+
+def is_session_not_found(stderr: str, stdout: str) -> bool:
+    """Return True when agent-device fails due to missing active session."""
+    combined = f"{stderr}\n{stdout}"
+    return "SESSION_NOT_FOUND" in combined or "No active session" in combined
+
+
+def run_agent_command(
+    bin_path: str,
+    argv: list[str],
+    device: DeviceInfo | None,
+    timeout_sec: float,
+    *,
+    allow_session_recovery: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Execute an agent-device CLI command, opening a default session on SESSION_NOT_FOUND."""
+    env = _subprocess_env(bin_path)
+    flags = subprocess_creation_flags()
+    proc = subprocess.run(
+        prepare_subprocess_argv(argv),
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        env=env,
+        creationflags=flags,
+        check=False,
+    )
+    if (
+        proc.returncode != 0
+        and allow_session_recovery
+        and device is not None
+        and is_session_not_found(proc.stderr, proc.stdout)
+    ):
+        open_proc = subprocess.run(
+            prepare_subprocess_argv(build_ensure_session_command(bin_path, device)),
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            env=env,
+            creationflags=flags,
+            check=False,
+        )
+        if open_proc.returncode == 0:
+            proc = subprocess.run(
+                prepare_subprocess_argv(argv),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                env=env,
+                creationflags=flags,
+                check=False,
+            )
+    return proc
+
+
 def build_command(bin_path: str, action: RemoteAction, device: DeviceInfo) -> list[str]:
     """Build an argv list for a single remote control action."""
     target = _target_flags(device)
@@ -232,14 +291,12 @@ class CommandQueueWorker(QThread):
             return
 
         try:
-            proc = subprocess.run(
-                prepare_subprocess_argv([bin_path, "devices", "--json"]),
-                capture_output=True,
-                text=True,
-                timeout=self._timeout_sec,
-                env=_subprocess_env(bin_path),
-                creationflags=subprocess_creation_flags(),
-                check=False,
+            proc = run_agent_command(
+                bin_path,
+                [bin_path, "devices", "--json"],
+                None,
+                self._timeout_sec,
+                allow_session_recovery=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             self.devices_loaded.emit([], f"기기 조회 실패: {exc}")
@@ -266,15 +323,13 @@ class CommandQueueWorker(QThread):
 
         self.command_started.emit(action.label)
         try:
-            argv = prepare_subprocess_argv(build_command(bin_path, action, device))
-            proc = subprocess.run(
+            argv = build_command(bin_path, action, device)
+            proc = run_agent_command(
+                bin_path,
                 argv,
-                capture_output=True,
-                text=True,
-                timeout=self._timeout_sec,
-                env=_subprocess_env(bin_path),
-                creationflags=subprocess_creation_flags(),
-                check=False,
+                device,
+                self._timeout_sec,
+                allow_session_recovery=(action.kind != "open"),
             )
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             self.command_finished.emit(False, f"{action.label} 실패: {exc}")

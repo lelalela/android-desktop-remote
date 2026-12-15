@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from device_worker import (
     DeviceInfo,
     RemoteAction,
     _subprocess_env,
     build_command,
+    build_ensure_session_command,
+    is_session_not_found,
     parse_devices_json,
     prepare_subprocess_argv,
+    run_agent_command,
     subprocess_creation_flags,
 )
 from media_monitor import (
@@ -199,6 +204,39 @@ class DeviceWorkerTests(unittest.TestCase):
 
         self.assertEqual(subprocess_creation_flags(platform="linux"), 0)
         self.assertNotEqual(subprocess_creation_flags(platform="win32"), 0)
+
+    def test_session_not_found_triggers_open_and_retry(self) -> None:
+        self.assertTrue(is_session_not_found("Error: No active session.\nCode: SESSION_NOT_FOUND", ""))
+        self.assertFalse(is_session_not_found("Error: Device offline", ""))
+        self.assertEqual(
+            build_ensure_session_command("agent-device", self.android_dev),
+            ["agent-device", "open", "--platform", "android", "--serial", "172.30.1.98:34215"],
+        )
+
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(
+                    argv, 1, stdout="", stderr="Error: No active session.\nCode: SESSION_NOT_FOUND"
+                )
+            if len(calls) == 2:
+                return subprocess.CompletedProcess(argv, 0, stdout="Opened: default\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="OK\n", stderr="")
+
+        with patch("device_worker.subprocess.run", side_effect=fake_run):
+            res = run_agent_command(
+                "agent-device",
+                ["agent-device", "home", "--platform", "android", "--serial", "172.30.1.98:34215"],
+                self.android_dev,
+                timeout_sec=5.0,
+            )
+
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[1][:2], ["agent-device", "open"])
+        self.assertEqual(calls[2][:2], ["agent-device", "home"])
 
 
 class PresetTests(unittest.TestCase):
