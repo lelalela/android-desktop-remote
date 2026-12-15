@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
     QSizePolicy,
@@ -32,6 +33,12 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from adb_connector import (
+    WirelessConnectWorker,
+    extract_ip_from_serial,
+    load_last_ip,
+    save_last_ip,
+)
 from device_worker import CommandQueueWorker, DeviceInfo, RemoteAction
 from media_monitor import MediaMonitorWorker, MediaTrack
 from presets import RemotePresets
@@ -68,6 +75,17 @@ QComboBox {
     border-radius: 5px;
     padding: 3px 6px;
     font-size: 11px;
+}
+QLineEdit {
+    background-color: #23262f;
+    color: #f1f3f5;
+    border: 1px solid #343947;
+    border-radius: 5px;
+    padding: 3px 6px;
+    font-size: 11px;
+}
+QLineEdit:focus {
+    border-color: #3b66a8;
 }
 QPushButton {
     background-color: #262a34;
@@ -251,6 +269,7 @@ class RemoteWindow(QWidget):
         self._media_monitor = media_monitor
         self._presets = presets
         self._devices: list[DeviceInfo] = []
+        self._connect_worker_thread: WirelessConnectWorker | None = None
 
         self.setObjectName("RemoteWindow")
         self.setWindowTitle("Phone Remote")
@@ -319,6 +338,24 @@ class RemoteWindow(QWidget):
         hide_btn.clicked.connect(self.hide)
         top_row.addWidget(hide_btn)
         root.addLayout(top_row)
+
+        # Wireless ADB auto-connect bar
+        adb_row = QHBoxLayout()
+        adb_row.setSpacing(4)
+        self._ip_input = QLineEdit()
+        self._ip_input.setPlaceholderText("폰 IP (예: 172.30.1.98)")
+        saved_ip = load_last_ip()
+        if saved_ip:
+            self._ip_input.setText(saved_ip)
+        self._ip_input.returnPressed.connect(self.connect_wireless)
+        adb_row.addWidget(self._ip_input, 1)
+
+        self._connect_btn = QPushButton("무선 연결")
+        self._connect_btn.setObjectName("SmallIconBtn")
+        self._connect_btn.setToolTip("입력한 IP의 무선 디버깅 포트(30000~49999)를 찾아 ADB 연결")
+        self._connect_btn.clicked.connect(self.connect_wireless)
+        adb_row.addWidget(self._connect_btn)
+        root.addLayout(adb_row)
 
         # Now-playing marquee title bar
         self._now_playing = MarqueeLabel()
@@ -453,6 +490,37 @@ class RemoteWindow(QWidget):
         self.set_status("기기 목록 새로고침 중...")
         self._worker.enqueue_refresh()
 
+    def connect_wireless(self) -> None:
+        """Scan wireless debugging ports for entered IP and run `adb connect` asynchronously."""
+        if self._connect_worker_thread is not None and self._connect_worker_thread.isRunning():
+            return
+        ip_text = self._ip_input.text().strip()
+        if not ip_text:
+            self.set_status("연결할 폰 IP를 입력해", error=True)
+            self._ip_input.setFocus()
+            return
+
+        self._connect_btn.setEnabled(False)
+        self._connect_btn.setText("연결 중...")
+        self.set_status(f"{ip_text} 무선 디버깅 포트 스캔 중...")
+
+        thread = WirelessConnectWorker(ip_text)
+        thread.finished_with_result.connect(self._on_wireless_connect_finished)
+        self._connect_worker_thread = thread
+        thread.start()
+
+    def _on_wireless_connect_finished(self, ok: bool, message: str, normalized_ip: str) -> None:
+        self._connect_btn.setEnabled(True)
+        self._connect_btn.setText("무선 연결")
+        if ok:
+            if normalized_ip:
+                self._ip_input.setText(normalized_ip)
+                save_last_ip(normalized_ip)
+            self.set_status(message, error=False)
+            self._worker.enqueue_refresh()
+        else:
+            self.set_status(message, error=True)
+
     def _on_devices_loaded(self, devices: list[DeviceInfo], error: str) -> None:
         prev_id = self.selected_device().id if self.selected_device() else None
         self._devices = list(devices)
@@ -476,6 +544,11 @@ class RemoteWindow(QWidget):
 
         self._device_combo.setCurrentIndex(selected_idx)
         current = self.selected_device()
+        if current and not self._ip_input.text().strip():
+            detected_ip = extract_ip_from_serial(current.id)
+            if detected_ip:
+                self._ip_input.setText(detected_ip)
+                save_last_ip(detected_ip)
         if self._media_monitor is not None:
             self._media_monitor.set_device(current)
         if current and current.booted:
@@ -535,6 +608,11 @@ class RemoteWindow(QWidget):
         """Hide to tray instead of quitting when user clicks the window close button."""
         event.ignore()
         self.hide()
+
+    def shutdown(self) -> None:
+        """Wait briefly for any active wireless connect worker before exiting."""
+        if self._connect_worker_thread is not None and self._connect_worker_thread.isRunning():
+            self._connect_worker_thread.wait(2000)
 
 
 class RemoteTray(QSystemTrayIcon):

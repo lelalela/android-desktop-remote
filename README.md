@@ -8,11 +8,11 @@ PC 작업 중 화면 구석에 작은 리모컨을 띄워두고 무선 ADB로 �
 ## 주요 기능
 
 - **트레이 + 항상 위 플로팅 위젯**: 창 닫기(`X`) 또는 `—` 버튼으로 시스템 트레이로 최소화하고, 트레이 아이콘 클릭으로 즉시 보이기/숨기기 토글
-- **실시간 재생 제목창 (`MarqueeLabel`)**: `adb shell dumpsys media_session`으로 현재 재생 중인 곡/영상 제목과 아티스트(`▶ 제목 — 아티스트`)를 읽어 표시하며, 길이가 창 폭을 넘으면 왼쪽으로 부드럽게 순환 스크롤
+- **실시간 재생 제목창 (`MarqueeLabel`)**: `adb shell dumpsys media_session`으로 현재 재생 중인 곡/영상 제목과 아티스트(`▶ 제목 — 아티스트`)를 읽어 표시(유튜브 쇼츠 `snapshot` 폴백 지원)하며, 길이가 창 폭을 넘으면 왼쪽으로 부드럽게 순환 스크롤
 - **OS 미디어 & 볼륨 제어**: `agent-device hardware-button`을 통해 앱 종류에 관계없이 이전/재생·일시정지/다음/볼륨±/음소거 제어
 - **스와이프 & 네비게이션**: 상/하/좌/우 스와이프(쇼츠·릴스 넘김, 스크롤), 중앙 탭, 뒤로가기(`back`), 홈(`home`), 최근 앱(`app-switcher`)
 - **빠른 앱 실행 & 프리셋**: `presets.json`으로 자주 여는 앱과 화면 해상도별 스와이프 좌표 커스터마이징
-- **기기 자동 감지**: `agent-device devices --json`으로 부팅된 기기를 자동 선택하며, 무선 ADB 포트 변경 시 새로고침(`↻`) 버튼으로 즉시 재인식
+- **원클릭 무선 ADB 연결 & 기기 자동 감지**: 위젯 상단에 폰 IP만 입력하고 `무선 연결`을 누르면 `30000~49999` 포트를 스캔(`nmap` 또는 Python 비동기 폴백)해 자동 `adb connect`하고 기기 목록을 갱신하며, 마지막 입력 IP도 자동 기억 (`agent-device` 세션도 기기 시리얼별 자동 격리)
 
 ---
 
@@ -22,6 +22,7 @@ PC 작업 중 화면 구석에 작은 리모컨을 띄워두고 무선 ADB로 �
 device-test/
 ├── app.py               # 진입점 (QApplication, 트레이 + 위젯 + 모니터 초기화)
 ├── ui_widget.py         # 플로팅 위젯(RemoteWindow), 마퀴 제목창(MarqueeLabel), 트레이(RemoteTray)
+├── adb_connector.py     # 무선 ADB 포트 스캔(30000~49999) 및 IP 자동 연결/저장
 ├── device_worker.py     # 비동기 CLI 명령 큐(CommandQueueWorker) 및 디바이스 파서
 ├── media_monitor.py     # adb dumpsys media_session 백그라운드 폴링 및 파서
 ├── presets.py           # presets.json 로더 및 기본값 폴백

@@ -50,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
         window.set_status("시스템 트레이 미지원 — 창 모드로 실행", error=False)
 
     def shutdown_workers() -> None:
+        window.shutdown()
         media_monitor.stop()
         worker.stop()
 

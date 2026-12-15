@@ -9,6 +9,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from adb_connector import (
+    connect_wireless_adb,
+    extract_ip_from_serial,
+    find_connected_serial,
+    load_last_ip,
+    parse_nmap_open_ports,
+    save_last_ip,
+    validate_ip,
+)
 from device_worker import (
     DeviceInfo,
     RemoteAction,
@@ -305,6 +314,67 @@ class DeviceWorkerTests(unittest.TestCase):
 
         self.assertEqual(res.returncode, 0)
         self.assertEqual([c[1] for c in calls], ["hardware-button", "close", "open", "hardware-button"])
+
+
+class WirelessAdbConnectorTests(unittest.TestCase):
+    def test_validate_and_extract_ip(self) -> None:
+        self.assertEqual(validate_ip(" 172.30.1.98 "), "172.30.1.98")
+        self.assertIsNone(validate_ip("not-an-ip"))
+        self.assertIsNone(validate_ip(""))
+        self.assertEqual(extract_ip_from_serial("172.30.1.98:39229"), "172.30.1.98")
+        self.assertIsNone(extract_ip_from_serial("Pixel_API_35"))
+
+    def test_find_connected_serial_and_parse_nmap(self) -> None:
+        devices_out = (
+            "List of devices attached\n"
+            "172.30.1.98:34149\toffline\n"
+            "172.30.1.98:39229\tdevice\n"
+        )
+        self.assertEqual(find_connected_serial(devices_out, "172.30.1.98"), "172.30.1.98:39229")
+        self.assertIsNone(find_connected_serial("172.30.1.98:34149\toffline\n", "172.30.1.98"))
+
+        nmap_out = "39229/tcp open  unknown\n41234/tcp open  unknown\n"
+        self.assertEqual(parse_nmap_open_ports(nmap_out), [39229, 41234])
+
+    def test_save_and_load_last_ip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            self.assertEqual(load_last_ip(state), "")
+            save_last_ip("172.30.1.98", state)
+            self.assertEqual(load_last_ip(state), "172.30.1.98")
+
+    def test_connect_wireless_adb_returns_early_when_already_connected(self) -> None:
+        with patch("adb_connector.subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess(
+                ["adb", "devices"], 0, stdout="List of devices attached\n172.30.1.98:39229\tdevice\n", stderr=""
+            )
+            ok, msg = connect_wireless_adb("172.30.1.98", adb_bin="/usr/bin/adb")
+        self.assertTrue(ok)
+        self.assertIn("172.30.1.98:39229", msg)
+        mock_run.assert_called_once()
+
+    def test_connect_wireless_adb_scans_and_connects(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            if argv[1] == "devices":
+                return subprocess.CompletedProcess(argv, 0, stdout="List of devices attached\n", stderr="")
+            if argv[1] == "disconnect":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            if argv[1] == "connect":
+                return subprocess.CompletedProcess(argv, 0, stdout="connected to 172.30.1.98:39229\n", stderr="")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+
+        with (
+            patch("adb_connector.subprocess.run", side_effect=fake_run),
+            patch("adb_connector.scan_wireless_adb_ports", return_value=[39229]),
+        ):
+            ok, msg = connect_wireless_adb("172.30.1.98", adb_bin="/usr/bin/adb")
+
+        self.assertTrue(ok)
+        self.assertIn("172.30.1.98:39229", msg)
+        self.assertEqual([c[1] for c in calls], ["devices", "disconnect", "connect"])
 
 
 class PresetTests(unittest.TestCase):
