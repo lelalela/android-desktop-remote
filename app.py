@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
 from device_worker import CommandQueueWorker
 from media_monitor import MediaMonitorWorker
 from presets import load_presets
+from single_instance import SingleInstanceGuard
 from ui_widget import RemoteTray, RemoteWindow, create_remote_icon
 
 
@@ -26,6 +27,11 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
     app.setApplicationName("Phone Remote")
     app.setQuitOnLastWindowClosed(False)
+
+    guard = SingleInstanceGuard()
+    if guard.try_notify_running():
+        return 0
+    guard.start_server()
 
     icon = create_remote_icon()
     presets = load_presets()
@@ -49,7 +55,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         window.set_status("시스템 트레이 미지원 — 창 모드로 실행", error=False)
 
+    guard.activate_requested.connect(window.show_and_raise)
+
     def shutdown_workers() -> None:
+        guard.close()
         window.shutdown()
         media_monitor.stop()
         worker.stop()

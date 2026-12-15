@@ -7,7 +7,7 @@ PC 작업 중 화면 구석에 작은 리모컨을 띄워두고 무선 ADB로 �
 
 ## 주요 기능
 
-- **트레이 + 항상 위 플로팅 위젯**: 창 닫기(`X`) 또는 `—` 버튼으로 시스템 트레이로 최소화하고, 트레이 아이콘 클릭으로 즉시 보이기/숨기기 토글
+- **트레이 + 항상 위 플로팅 위젯 (단일 인스턴스)**: 창 닫기(`X`) 또는 `—` 버튼으로 시스템 트레이로 최소화하고, 트레이 아이콘 클릭 또는 앱 재실행 시 기존 창을 앞으로 띄워 트레이 중복 생성을 방지
 - **실시간 재생 제목창 (`MarqueeLabel`)**: `adb shell dumpsys media_session`으로 현재 재생 중인 곡/영상 제목과 아티스트(`▶ 제목 — 아티스트`)를 읽어 표시(유튜브 쇼츠 `snapshot` 폴백 지원)하며, 길이가 창 폭을 넘으면 왼쪽으로 부드럽게 순환 스크롤
 - **OS 미디어 & 볼륨 제어**: `agent-device hardware-button`을 통해 앱 종류에 관계없이 이전/재생·일시정지/다음/볼륨±/음소거 제어
 - **스와이프 & 네비게이션**: 상/하/좌/우 스와이프(쇼츠·릴스 넘김, 스크롤), 중앙 탭, 뒤로가기(`back`), 홈(`home`), 최근 앱(`app-switcher`)
@@ -20,7 +20,8 @@ PC 작업 중 화면 구석에 작은 리모컨을 띄워두고 무선 ADB로 �
 
 ```text
 device-test/
-├── app.py               # 진입점 (QApplication, 트레이 + 위젯 + 모니터 초기화)
+├── app.py               # 진입점 (QApplication, 단일 인스턴스, 트레이 + 위젯 + 모니터 초기화)
+├── single_instance.py   # QLocalServer/Socket 기반 단일 인스턴스 및 창 소환 가드
 ├── ui_widget.py         # 플로팅 위젯(RemoteWindow), 마퀴 제목창(MarqueeLabel), 트레이(RemoteTray)
 ├── adb_connector.py     # 무선 ADB 포트 스캔(30000~49999) 및 IP 자동 연결/저장
 ├── device_worker.py     # 비동기 CLI 명령 큐(CommandQueueWorker) 및 디바이스 파서

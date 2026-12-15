@@ -534,5 +534,34 @@ class MediaMonitorTests(unittest.TestCase):
         self.assertIsNone(parse_youtube_snapshot_json(non_shorts))
 
 
+class SingleInstanceTests(unittest.TestCase):
+    def test_second_instance_notifies_first_and_exits(self) -> None:
+        import os
+        import time
+        from PyQt6.QtWidgets import QApplication
+        from single_instance import SingleInstanceGuard
+
+        app = QApplication.instance() or QApplication([])
+        name = f"phone-remote-test-{os.getpid()}-{time.monotonic_ns()}"
+
+        primary = SingleInstanceGuard(server_name=name)
+        self.assertFalse(primary.try_notify_running(timeout_ms=100))
+        self.assertTrue(primary.start_server())
+
+        activated: list[bool] = []
+        primary.activate_requested.connect(lambda: activated.append(True))
+
+        secondary = SingleInstanceGuard(server_name=name)
+        self.assertTrue(secondary.try_notify_running(timeout_ms=300))
+
+        deadline = time.monotonic() + 1.0
+        while not activated and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+
+        primary.close()
+        self.assertEqual(activated, [True])
+
+
 if __name__ == "__main__":
     unittest.main()

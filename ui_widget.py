@@ -583,14 +583,19 @@ class RemoteWindow(QWidget):
         )
         self._status_label.setText(message)
 
+    def show_and_raise(self) -> None:
+        """Show the widget from tray or background and bring it to the front."""
+        self.setWindowState((self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
     def toggle_visibility(self) -> None:
         """Toggle widget visibility and bring it forward when shown."""
         if self.isVisible():
             self.hide()
         else:
-            self.show()
-            self.raise_()
-            self.activateWindow()
+            self.show_and_raise()
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt override
         """Resume background media metadata polling when widget becomes visible."""
