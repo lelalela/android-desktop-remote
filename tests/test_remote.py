@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -224,7 +225,7 @@ class DeviceWorkerTests(unittest.TestCase):
             link_bin.symlink_to(real_bin)
 
             env = _subprocess_env(str(link_bin))
-            self.assertEqual(env["PATH"].split(":")[0], str(bin_dir))
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], str(bin_dir))
 
     def test_windows_cmd_wrapping_and_creation_flags(self) -> None:
         cmd = [r"C:\Users\me\AppData\Roaming\npm\agent-device.cmd", "home", "--platform", "android"]
@@ -470,7 +471,7 @@ class PresetTests(unittest.TestCase):
             external.write_text("{}", encoding="utf-8")
 
             resolved = resolve_presets_path(None, frozen=True, executable=str(exe))
-            self.assertEqual(resolved, external)
+            self.assertEqual(resolved.resolve(), external.resolve())
 
 
 SAMPLE_DUMPSYS = """
