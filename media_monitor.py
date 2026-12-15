@@ -17,6 +17,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from device_worker import (
     DeviceInfo,
+    build_snapshot_command,
     resolve_agent_device_bin,
     run_agent_command,
     subprocess_creation_flags,
@@ -356,16 +357,7 @@ class MediaMonitorWorker(QThread):
 
         self._last_snapshot_at = now
         try:
-            argv = [
-                bin_path,
-                "snapshot",
-                "-i",
-                "--json",
-                "--platform",
-                device.platform,
-                "--serial",
-                device.id,
-            ]
+            argv = build_snapshot_command(bin_path, device)
             snap = run_agent_command(
                 bin_path,
                 argv,

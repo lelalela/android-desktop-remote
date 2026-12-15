@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -132,13 +133,25 @@ def parse_devices_json(raw: str) -> list[DeviceInfo]:
     return devices
 
 
+def session_name_for_device(device: DeviceInfo) -> str:
+    """Return a deterministic agent-device session name scoped to a specific device id."""
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", device.id).strip("-")
+    return f"remote-{slug}" if slug else "remote-default"
+
+
 def _target_flags(device: DeviceInfo) -> list[str]:
     flags = ["--platform", device.platform]
     if device.platform in {"ios", "apple", "macos"}:
         flags.extend(["--udid", device.id])
     else:
         flags.extend(["--serial", device.id])
+    flags.extend(["--session", session_name_for_device(device)])
     return flags
+
+
+def build_snapshot_command(bin_path: str, device: DeviceInfo) -> list[str]:
+    """Build interactive JSON snapshot command for a target device."""
+    return [bin_path, "snapshot", "-i", "--json", *_target_flags(device)]
 
 
 def build_ensure_session_command(bin_path: str, device: DeviceInfo) -> list[str]:
@@ -152,6 +165,12 @@ def is_session_not_found(stderr: str, stdout: str) -> bool:
     return "SESSION_NOT_FOUND" in combined or "No active session" in combined
 
 
+def is_session_bound_mismatch(stderr: str, stdout: str) -> bool:
+    """Return True when a session is bound to a different device or stale port."""
+    combined = f"{stderr}\n{stdout}"
+    return "already bound to" in combined
+
+
 def run_agent_command(
     bin_path: str,
     argv: list[str],
@@ -160,7 +179,7 @@ def run_agent_command(
     *,
     allow_session_recovery: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute an agent-device CLI command, opening a default session on SESSION_NOT_FOUND."""
+    """Execute an agent-device CLI command, recovering missing or stale-bound sessions."""
     env = _subprocess_env(bin_path)
     flags = subprocess_creation_flags()
     proc = subprocess.run(
@@ -172,24 +191,14 @@ def run_agent_command(
         creationflags=flags,
         check=False,
     )
-    if (
-        proc.returncode != 0
-        and allow_session_recovery
-        and device is not None
-        and is_session_not_found(proc.stderr, proc.stdout)
-    ):
-        open_proc = subprocess.run(
-            prepare_subprocess_argv(build_ensure_session_command(bin_path, device)),
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            env=env,
-            creationflags=flags,
-            check=False,
-        )
-        if open_proc.returncode == 0:
-            proc = subprocess.run(
-                prepare_subprocess_argv(argv),
+    if proc.returncode != 0 and device is not None:
+        mismatch = is_session_bound_mismatch(proc.stderr, proc.stdout)
+        missing = allow_session_recovery and is_session_not_found(proc.stderr, proc.stdout)
+        if mismatch:
+            subprocess.run(
+                prepare_subprocess_argv(
+                    [bin_path, "close", "--session", session_name_for_device(device)]
+                ),
                 capture_output=True,
                 text=True,
                 timeout=timeout_sec,
@@ -197,6 +206,26 @@ def run_agent_command(
                 creationflags=flags,
                 check=False,
             )
+        if mismatch or missing:
+            open_proc = subprocess.run(
+                prepare_subprocess_argv(build_ensure_session_command(bin_path, device)),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                env=env,
+                creationflags=flags,
+                check=False,
+            )
+            if open_proc.returncode == 0:
+                proc = subprocess.run(
+                    prepare_subprocess_argv(argv),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    env=env,
+                    creationflags=flags,
+                    check=False,
+                )
     return proc
 
 
