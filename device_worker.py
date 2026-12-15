@@ -16,7 +16,7 @@ from typing import Literal
 from PyQt6.QtCore import QThread, pyqtSignal
 
 
-ActionKind = Literal["hardware", "nav", "swipe", "tap", "open"]
+ActionKind = Literal["hardware", "nav", "swipe", "tap", "open", "seek"]
 
 
 @dataclass(frozen=True)
@@ -229,6 +229,73 @@ def run_agent_command(
     return proc
 
 
+def build_double_tap_command(bin_path: str, x: int, y: int, device: DeviceInfo) -> list[str]:
+    """Build a double-tap press command at dynamic coordinates for 10s video seek."""
+    return [bin_path, "press", str(x), str(y), "--double-tap", *_target_flags(device)]
+
+
+def _extract_valid_rect(node: object) -> tuple[int, int, int, int] | None:
+    if not isinstance(node, dict):
+        return None
+    rect = node.get("rect")
+    if not isinstance(rect, dict):
+        return None
+    x = rect.get("x")
+    y = rect.get("y")
+    w = rect.get("width")
+    h = rect.get("height")
+    if (
+        isinstance(x, (int, float))
+        and isinstance(y, (int, float))
+        and isinstance(w, (int, float))
+        and isinstance(h, (int, float))
+        and w > 0
+        and h > 0
+    ):
+        return (int(x), int(y), int(w), int(h))
+    return None
+
+
+def resolve_seek_point_from_snapshot(raw_json: str, direction: str) -> tuple[int, int]:
+    """Compute left/right double-tap (x, y) from watch_player rect or screen viewport."""
+    if direction not in {"back", "forward"}:
+        raise ValueError(f"unsupported seek direction: {direction}")
+
+    x_ratio = 0.25 if direction == "back" else 0.75
+    fallback = (int(1080 * x_ratio), 398)
+
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return fallback
+
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return fallback
+
+    nodes = data.get("nodes")
+    if isinstance(nodes, list):
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            ident = str(node.get("identifier") or "")
+            label = str(node.get("label") or "")
+            if "watch_player" in ident or label in {"동영상 플레이어", "Video player"}:
+                rect = _extract_valid_rect(node)
+                if rect:
+                    rx, ry, rw, rh = rect
+                    return (rx + int(rw * x_ratio), ry + int(rh * 0.5))
+
+    viewport = data.get("viewport")
+    if isinstance(viewport, dict):
+        vw = viewport.get("width")
+        vh = viewport.get("height")
+        if isinstance(vw, (int, float)) and isinstance(vh, (int, float)) and vw > 0 and vh > 0:
+            return (int(vw * x_ratio), int(vh * 0.5))
+
+    return fallback
+
+
 def build_command(bin_path: str, action: RemoteAction, device: DeviceInfo) -> list[str]:
     """Build an argv list for a single remote control action."""
     target = _target_flags(device)
@@ -352,7 +419,26 @@ class CommandQueueWorker(QThread):
 
         self.command_started.emit(action.label)
         try:
-            argv = build_command(bin_path, action, device)
+            if action.kind == "seek":
+                if len(action.args) != 1:
+                    raise ValueError("seek action expects 1 direction")
+                snap = run_agent_command(
+                    bin_path,
+                    build_snapshot_command(bin_path, device),
+                    device,
+                    self._timeout_sec,
+                    allow_session_recovery=True,
+                )
+                if snap.returncode != 0:
+                    detail = (snap.stderr or snap.stdout or f"exit {snap.returncode}").strip().splitlines()
+                    msg = detail[0] if detail else f"exit {snap.returncode}"
+                    self.command_finished.emit(False, f"{action.label} 오류: {msg}")
+                    return
+                sx, sy = resolve_seek_point_from_snapshot(snap.stdout, action.args[0])
+                argv = build_double_tap_command(bin_path, sx, sy, device)
+            else:
+                argv = build_command(bin_path, action, device)
+
             proc = run_agent_command(
                 bin_path,
                 argv,

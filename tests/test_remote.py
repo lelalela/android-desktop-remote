@@ -23,11 +23,13 @@ from device_worker import (
     RemoteAction,
     _subprocess_env,
     build_command,
+    build_double_tap_command,
     build_ensure_session_command,
     is_session_bound_mismatch,
     is_session_not_found,
     parse_devices_json,
     prepare_subprocess_argv,
+    resolve_seek_point_from_snapshot,
     run_agent_command,
     session_name_for_device,
     subprocess_creation_flags,
@@ -314,6 +316,66 @@ class DeviceWorkerTests(unittest.TestCase):
 
         self.assertEqual(res.returncode, 0)
         self.assertEqual([c[1] for c in calls], ["hardware-button", "close", "open", "hardware-button"])
+
+    def test_resolve_seek_point_portrait_and_landscape(self) -> None:
+        portrait_snap = json.dumps(
+            {
+                "success": True,
+                "data": {
+                    "viewport": {"width": 1080, "height": 2340},
+                    "nodes": [
+                        {
+                            "identifier": "app.morphe.android.youtube:id/watch_player",
+                            "label": "동영상 플레이어",
+                            "rect": {"x": 0, "y": 94, "width": 1080, "height": 608},
+                        }
+                    ],
+                },
+            }
+        )
+        self.assertEqual(resolve_seek_point_from_snapshot(portrait_snap, "back"), (270, 398))
+        self.assertEqual(resolve_seek_point_from_snapshot(portrait_snap, "forward"), (810, 398))
+
+        landscape_snap = json.dumps(
+            {
+                "success": True,
+                "data": {
+                    "viewport": {"width": 2340, "height": 1080},
+                    "nodes": [
+                        {
+                            "identifier": "app.morphe.android.youtube:id/watch_player",
+                            "rect": {"x": 0, "y": 0, "width": 2340, "height": 1080},
+                        }
+                    ],
+                },
+            }
+        )
+        self.assertEqual(resolve_seek_point_from_snapshot(landscape_snap, "back"), (585, 540))
+        self.assertEqual(resolve_seek_point_from_snapshot(landscape_snap, "forward"), (1755, 540))
+
+    def test_resolve_seek_point_falls_back_to_viewport_and_double_tap_cmd(self) -> None:
+        viewport_only = json.dumps(
+            {"success": True, "data": {"viewport": {"width": 2000, "height": 1000}, "nodes": []}}
+        )
+        self.assertEqual(resolve_seek_point_from_snapshot(viewport_only, "back"), (500, 500))
+        self.assertEqual(resolve_seek_point_from_snapshot(viewport_only, "forward"), (1500, 500))
+
+        self.assertEqual(
+            build_double_tap_command("agent-device", 810, 398, self.android_dev),
+            [
+                "agent-device",
+                "press",
+                "810",
+                "398",
+                "--double-tap",
+                "--platform",
+                "android",
+                "--serial",
+                "172.30.1.98:34215",
+                "--session",
+                "remote-172-30-1-98-34215",
+            ],
+        )
 
 
 class WirelessAdbConnectorTests(unittest.TestCase):

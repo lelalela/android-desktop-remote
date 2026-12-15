@@ -380,6 +380,22 @@ class RemoteWindow(QWidget):
         )
         root.addLayout(media_row)
 
+        seek_row = self._equal_row(
+            [
+                self._make_btn(
+                    "⏪ -10s",
+                    RemoteAction("seek", "10초 뒤로", ("back",)),
+                    tooltip="플레이어 왼쪽 더블탭 (가로/세로 자동 대응)",
+                ),
+                self._make_btn(
+                    "⏩ +10s",
+                    RemoteAction("seek", "10초 앞으로", ("forward",)),
+                    tooltip="플레이어 오른쪽 더블탭 (가로/세로 자동 대응)",
+                ),
+            ]
+        )
+        root.addLayout(seek_row)
+
         self._vol_buttons = [
             self._make_btn("🔉 -", RemoteAction("hardware", "볼륨-", ("volume-down",)), tooltip="볼륨 줄이기"),
             self._make_btn("🔇", RemoteAction("hardware", "음소거", ("mute",)), tooltip="음소거 토글"),
