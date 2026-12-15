@@ -235,6 +235,11 @@ pyinstaller --noconsole --onefile --name phone-remote --add-data "presets.json;.
 
 > **팁**: 빌드된 실행파일(`phone-remote` / `phone-remote.exe`)과 같은 폴더에 `presets.json`을 두면 번들 내부 설정보다 외부 `presets.json`을 우선 읽어 바로 커스터마이징할 수 있습니다.
 
+### 4. GitHub Actions 자동 빌드 (Windows / Linux)
+[`.github/workflows/build.yml`](.github/workflows/build.yml)이 설정되어 있어 직접 빌드하지 않아도 실행파일을 받을 수 있습니다.
+- **`main` 푸시 / 수동 실행 (`Actions` 탭)**: 테스트 통과 후 `phone-remote-windows-x64.zip`과 `phone-remote-linux-x64.tar.gz` 아티팩트 자동 생성
+- **버전 태그(`v*`) 푸시**: `git tag v1.0.0 && git push origin v1.0.0` 실행 시 GitHub **Releases** 페이지에 Windows·Linux 압축 파일 자동 업로드
+
 ---
 
 ## 커스터마이징 (`presets.json`)
