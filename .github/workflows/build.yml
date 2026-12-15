@@ -110,5 +110,6 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             artifacts/phone-remote-windows-x64/phone-remote-windows-x64.zip \
             artifacts/phone-remote-linux-x64/phone-remote-linux-x64.tar.gz \
+            --repo "${{ github.repository }}" \
             --title "Phone Remote ${GITHUB_REF_NAME}" \
             --generate-notes
