@@ -483,13 +483,20 @@ class RemoteWindow(QWidget):
         self._worker.devices_loaded.connect(self._on_devices_loaded)
         self._worker.command_started.connect(lambda lbl: self.set_status(f"실행 중: {lbl}..."))
         self._worker.command_finished.connect(self._on_command_finished)
+        self._worker.action_succeeded.connect(self._on_action_succeeded)
         if self._media_monitor is not None:
             self._media_monitor.media_updated.connect(self._on_media_updated)
 
     def _on_command_finished(self, ok: bool, msg: str) -> None:
         self.set_status(msg, error=not ok)
-        if ok and self._media_monitor is not None:
-            QTimer.singleShot(450, self._media_monitor.trigger_refresh)
+
+    def _on_action_succeeded(self, kind: str) -> None:
+        if self._media_monitor is not None:
+            allow_snap = kind in {"swipe", "tap", "open", "seek"}
+            QTimer.singleShot(
+                450,
+                lambda s=allow_snap: self._media_monitor.trigger_refresh(allow_snapshot=s),
+            )
 
     def _on_device_selection_changed(self, _index: int) -> None:
         if self._media_monitor is not None:

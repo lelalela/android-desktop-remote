@@ -348,6 +348,7 @@ class CommandQueueWorker(QThread):
     devices_loaded = pyqtSignal(list, str)
     command_started = pyqtSignal(str)
     command_finished = pyqtSignal(bool, str)
+    action_succeeded = pyqtSignal(str)
 
     def __init__(self, timeout_sec: float = 10.0) -> None:
         super().__init__()
@@ -457,3 +458,4 @@ class CommandQueueWorker(QThread):
             return
 
         self.command_finished.emit(True, f"완료: {action.label}")
+        self.action_succeeded.emit(action.kind)

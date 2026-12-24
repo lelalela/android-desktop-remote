@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -248,29 +247,25 @@ class MediaMonitorWorker(QThread):
         self,
         interval_sec: float = 2.5,
         timeout_sec: float = 3.0,
-        snapshot_cooldown_sec: float = 5.0,
     ) -> None:
         super().__init__()
         self._interval_sec = interval_sec
         self._timeout_sec = timeout_sec
-        self._snapshot_cooldown_sec = snapshot_cooldown_sec
         self._lock = threading.Lock()
         self._device: DeviceInfo | None = None
         self._polling_enabled = True
         self._stop_flag = False
-        self._force_snapshot = False
-        self._last_snapshot_at = 0.0
+        self._snapshot_requested = False
         self._cached_shorts_track: MediaTrack | None = None
         self._wake_event = threading.Event()
 
     def set_device(self, device: DeviceInfo | None) -> None:
-        """Update target device and wake worker for immediate refresh."""
+        """Update target device and wake worker for immediate metadata refresh."""
         with self._lock:
             if device != self._device:
                 self._cached_shorts_track = None
-                self._last_snapshot_at = 0.0
+                self._snapshot_requested = False
             self._device = device
-            self._force_snapshot = True
         self._wake_event.set()
 
     def set_polling_enabled(self, enabled: bool) -> None:
@@ -280,10 +275,11 @@ class MediaMonitorWorker(QThread):
         if enabled:
             self._wake_event.set()
 
-    def trigger_refresh(self) -> None:
-        """Request an immediate out-of-cycle metadata poll."""
+    def trigger_refresh(self, *, allow_snapshot: bool = False) -> None:
+        """Request an immediate metadata poll, optionally running one-shot Shorts snapshot."""
         with self._lock:
-            self._force_snapshot = True
+            if allow_snapshot:
+                self._snapshot_requested = True
         self._wake_event.set()
 
     def stop(self) -> None:
@@ -300,9 +296,11 @@ class MediaMonitorWorker(QThread):
                     return
                 device = self._device
                 enabled = self._polling_enabled
+                allow_snapshot = self._snapshot_requested
+                self._snapshot_requested = False
 
             if enabled and device and device.booted and device.platform == "android":
-                track = self._poll_device(device)
+                track = self._poll_device(device, allow_snapshot=allow_snapshot)
                 self.media_updated.emit(track)
             elif not device or not device.booted:
                 self.media_updated.emit(None)
@@ -310,7 +308,7 @@ class MediaMonitorWorker(QThread):
             self._wake_event.wait(self._interval_sec)
             self._wake_event.clear()
 
-    def _poll_device(self, device: DeviceInfo) -> MediaTrack | None:
+    def _poll_device(self, device: DeviceInfo, *, allow_snapshot: bool = False) -> MediaTrack | None:
         adb_bin = resolve_adb_bin()
         if not adb_bin:
             return None
@@ -335,27 +333,22 @@ class MediaMonitorWorker(QThread):
             return track
 
         if is_youtube_media_button_active(proc.stdout):
-            shorts_track = self._poll_youtube_shorts(device)
-            if shorts_track is not None:
-                return shorts_track
+            if allow_snapshot:
+                shorts_track = self._fetch_youtube_shorts_once(device)
+                if shorts_track is not None:
+                    return shorts_track
+            elif self._cached_shorts_track is not None:
+                return self._cached_shorts_track
+            return track
 
         self._cached_shorts_track = None
         return track
 
-    def _poll_youtube_shorts(self, device: DeviceInfo) -> MediaTrack | None:
-        with self._lock:
-            force = self._force_snapshot
-            self._force_snapshot = False
-
-        now = time.monotonic()
-        if not force and (now - self._last_snapshot_at) < self._snapshot_cooldown_sec:
-            return self._cached_shorts_track
-
+    def _fetch_youtube_shorts_once(self, device: DeviceInfo) -> MediaTrack | None:
         bin_path = resolve_agent_device_bin()
         if not bin_path:
             return self._cached_shorts_track
 
-        self._last_snapshot_at = now
         try:
             argv = build_snapshot_command(bin_path, device)
             snap = run_agent_command(

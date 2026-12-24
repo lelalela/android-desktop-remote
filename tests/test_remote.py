@@ -596,6 +596,37 @@ class MediaMonitorTests(unittest.TestCase):
         )
         self.assertIsNone(parse_youtube_snapshot_json(non_shorts))
 
+    def test_periodic_poll_does_not_call_snapshot(self) -> None:
+        from media_monitor import MediaMonitorWorker
+
+        dev = DeviceInfo(
+            id="100.114.163.93:44875",
+            name="SM S916N",
+            platform="android",
+            kind="device",
+            booted=True,
+        )
+        dumpsys_no_title = """
+  Media button session is app.morphe.android.youtube/YouTube playerlib/54 (userId=0)
+      package=app.morphe.android.youtube
+      state=PlaybackState {state=NONE(0), position=0}
+      metadata: size=6, description=null, null, null
+"""
+        worker = MediaMonitorWorker()
+        with (
+            patch("media_monitor.resolve_adb_bin", return_value="/usr/bin/adb"),
+            patch(
+                "media_monitor.subprocess.run",
+                return_value=subprocess.CompletedProcess(["adb"], 0, stdout=dumpsys_no_title, stderr=""),
+            ),
+            patch.object(worker, "_fetch_youtube_shorts_once") as mock_fetch,
+        ):
+            worker._poll_device(dev, allow_snapshot=False)
+            mock_fetch.assert_not_called()
+
+            worker._poll_device(dev, allow_snapshot=True)
+            mock_fetch.assert_called_once_with(dev)
+
 
 class SingleInstanceTests(unittest.TestCase):
     def test_second_instance_notifies_first_and_exits(self) -> None:
