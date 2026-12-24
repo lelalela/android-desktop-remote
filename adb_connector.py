@@ -12,8 +12,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from device_worker import subprocess_creation_flags
-from media_monitor import resolve_adb_bin
+from device_worker import resolve_adb_bin, subprocess_creation_flags
 
 
 _NMAP_PORT_RE = re.compile(r"^(\d+)/tcp\s+open\b", re.MULTILINE)
@@ -84,6 +83,21 @@ def find_connected_serial(adb_devices_output: str, ip: str) -> str | None:
         if serial == ip or serial.startswith(f"{ip}:"):
             return serial
     return None
+
+
+def find_stale_serials(adb_devices_output: str, ip: str) -> list[str]:
+    """Return offline/unauthorized `ip:port` entries for `ip` so disconnect can target exact ports."""
+    stale: list[str] = []
+    for line in adb_devices_output.splitlines():
+        match = _ADB_DEVICE_LINE_RE.match(line.strip())
+        if not match:
+            continue
+        serial, state = match.group(1), match.group(2)
+        if state == "device":
+            continue
+        if serial == ip or serial.startswith(f"{ip}:"):
+            stale.append(serial)
+    return stale
 
 
 def parse_nmap_open_ports(nmap_output: str) -> list[int]:
@@ -178,18 +192,19 @@ def connect_wireless_adb(ip_raw: str, adb_bin: str | None = None) -> tuple[bool,
     if existing:
         return True, f"이미 연결됨: {existing}"
 
-    # Clear stale/offline wireless sessions for this IP before scanning.
-    try:
-        subprocess.run(
-            [adb, "disconnect", ip],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            creationflags=flags,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    # Clear stale/offline wireless sessions (exact ip:port) before scanning.
+    for stale_serial in find_stale_serials(devices_proc.stdout, ip):
+        try:
+            subprocess.run(
+                [adb, "disconnect", stale_serial],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                creationflags=flags,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     ports = scan_wireless_adb_ports(ip)
     if not ports:
@@ -212,7 +227,31 @@ def connect_wireless_adb(ip_raw: str, adb_bin: str | None = None) -> tuple[bool,
         out = f"{conn_proc.stdout}\n{conn_proc.stderr}".lower()
         if conn_proc.returncode == 0 and ("connected to" in out or "already connected" in out):
             if "failed" not in out and "cannot connect" not in out:
-                return True, f"무선 ADB 연결됨: {target}"
+                try:
+                    verify_proc = subprocess.run(
+                        [adb, "devices"],
+                        capture_output=True,
+                        text=True,
+                        timeout=4.0,
+                        creationflags=flags,
+                        check=False,
+                    )
+                    if find_connected_serial(verify_proc.stdout, ip):
+                        return True, f"무선 ADB 연결됨: {target}"
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                # Disconnect non-responsive offline endpoint so it doesn't linger.
+                try:
+                    subprocess.run(
+                        [adb, "disconnect", target],
+                        capture_output=True,
+                        text=True,
+                        timeout=4.0,
+                        creationflags=flags,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
 
     tried = ", ".join(str(p) for p in ports)
     return False, f"연결 실패 (발견 포트: {tried}) — 무선 디버깅/페어링 상태 확인"

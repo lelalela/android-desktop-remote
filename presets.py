@@ -12,8 +12,8 @@ from typing import Tuple
 DEFAULT_TAP_CENTER: Tuple[int, int] = (540, 1109)
 
 DEFAULT_SWIPES: dict[str, Tuple[int, int, int, int]] = {
-    "up": (540, 1600, 540, 500),
-    "down": (540, 600, 540, 1650),
+    "up": (540, 1500, 540, 700),
+    "down": (540, 700, 540, 1500),
     "left": (850, 1170, 230, 1170),
     "right": (230, 1170, 850, 1170),
 }

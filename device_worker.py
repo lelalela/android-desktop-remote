@@ -1,8 +1,7 @@
-"""Asynchronous agent-device CLI runner, device discovery, and command builders."""
+"""Asynchronous pure-adb CLI runner, device discovery, and command builders."""
 
 from __future__ import annotations
 
-import json
 import os
 import queue
 import re
@@ -18,10 +17,26 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 ActionKind = Literal["hardware", "nav", "swipe", "tap", "open", "seek"]
 
+_KEYEVENTS: dict[str, str] = {
+    "media-play-pause": "85",
+    "media-next": "87",
+    "media-previous": "88",
+    "volume-up": "24",
+    "volume-down": "25",
+    "mute": "164",
+    "back": "4",
+    "home": "3",
+    "app-switcher": "187",
+}
+
+_CUR_SIZE_RE = re.compile(r"\bcur=(\d+)x(\d+)\b")
+_PHYSICAL_SIZE_RE = re.compile(r"Physical size:\s*(\d+)x(\d+)")
+_ADB_MODEL_RE = re.compile(r"\bmodel:(\S+)")
+
 
 @dataclass(frozen=True)
 class DeviceInfo:
-    """Device entry returned by `agent-device devices --json`."""
+    """Device entry returned by `adb devices -l`."""
 
     id: str
     name: str
@@ -33,7 +48,7 @@ class DeviceInfo:
 
     @property
     def display_label(self) -> str:
-        state = "연결됨" if self.booted else "꺼짐"
+        state = "연결됨" if self.booted else "오프라인"
         return f"{self.name} ({self.id}) [{state}]"
 
 
@@ -53,283 +68,122 @@ def subprocess_creation_flags(platform: str | None = None) -> int:
     return 0
 
 
-def prepare_subprocess_argv(argv: list[str], platform: str | None = None) -> list[str]:
-    """Wrap Windows .cmd/.bat shims via cmd.exe /c without using shell=True."""
-    if (platform or sys.platform) == "win32" and argv and argv[0].lower().endswith((".cmd", ".bat")):
-        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", *argv]
-    return argv
-
-
-def resolve_agent_device_bin() -> str | None:
-    """Find the agent-device executable across env, PATH, npm (Windows), and nvm."""
-    env_bin = os.environ.get("AGENT_DEVICE_BIN")
+def resolve_adb_bin() -> str | None:
+    """Locate adb binary across env, PATH, Windows Android SDK, and Linux standard path."""
+    env_bin = os.environ.get("ADB_BIN")
     if env_bin and Path(env_bin).is_file():
         return env_bin
 
-    found = shutil.which("agent-device")
+    found = shutil.which("adb")
     if found:
         return found
 
     if sys.platform == "win32":
-        appdata = os.environ.get("APPDATA")
-        if appdata:
-            npm_dir = Path(appdata) / "npm"
-            for name in ("agent-device.cmd", "agent-device.exe", "agent-device"):
-                candidate = npm_dir / name
-                if candidate.is_file():
-                    return str(candidate)
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            sdk_adb = Path(local_app_data) / "Android" / "Sdk" / "platform-tools" / "adb.exe"
+            if sdk_adb.is_file():
+                return str(sdk_adb)
+        return None
 
-    nvm_dir = Path.home() / ".nvm" / "versions" / "node"
-    if nvm_dir.is_dir():
-        candidates = sorted(nvm_dir.glob("*/bin/agent-device"), reverse=True)
-        for candidate in candidates:
-            if candidate.is_file():
-                return str(candidate)
-    return None
+    fallback = Path("/usr/bin/adb")
+    return str(fallback) if fallback.is_file() else None
 
 
-def _subprocess_env(bin_path: str) -> dict[str, str]:
-    env = os.environ.copy()
-    # Keep symlink's own directory (e.g. ~/.nvm/.../bin) so shebang `env node` finds node.
-    bin_dir = str(Path(bin_path).parent)
-    current_path = env.get("PATH", "")
-    if bin_dir not in current_path.split(os.pathsep):
-        env["PATH"] = f"{bin_dir}{os.pathsep}{current_path}" if current_path else bin_dir
-    return env
-
-
-def parse_devices_json(raw: str) -> list[DeviceInfo]:
-    """Parse `agent-device devices --json` stdout, sorting booted devices first."""
-    payload = json.loads(raw)
-    if not isinstance(payload, dict) or not payload.get("success"):
-        raise ValueError("devices --json 응답이 올바르지 않음")
-
-    data = payload.get("data")
-    if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
-        raise ValueError("devices 목록 필드가 없음")
-
+def parse_adb_devices(raw: str) -> list[DeviceInfo]:
+    """Parse `adb devices -l` output, sorting online devices first."""
     devices: list[DeviceInfo] = []
-    for item in data["devices"]:
-        if not isinstance(item, dict):
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("List of devices"):
             continue
-        dev_id = item.get("id")
-        name = item.get("name")
-        platform = item.get("platform")
-        if not isinstance(dev_id, str) or not isinstance(name, str) or not isinstance(platform, str):
+        parts = stripped.split()
+        if len(parts) < 2:
             continue
+        serial, state = parts[0], parts[1]
+        if state not in {"device", "offline", "unauthorized"}:
+            continue
+
+        model_match = _ADB_MODEL_RE.search(stripped)
+        model = model_match.group(1).replace("_", " ") if model_match else serial
+        kind = "emulator" if serial.startswith("emulator-") else "device"
         devices.append(
             DeviceInfo(
-                id=dev_id,
-                name=name,
-                platform=platform,
-                kind=str(item.get("kind") or "device"),
-                booted=bool(item.get("booted", False)),
-                model=str(item.get("model") or ""),
-                os_version=str(item.get("osVersion") or ""),
+                id=serial,
+                name=model,
+                platform="android",
+                kind=kind,
+                booted=(state == "device"),
+                model=model,
             )
         )
 
-    devices.sort(key=lambda d: (not d.booted, d.kind != "device", d.name))
+    devices.sort(key=lambda d: (not d.booted, d.kind != "device", d.name, d.id))
     return devices
 
 
-def session_name_for_device(device: DeviceInfo) -> str:
-    """Return a deterministic agent-device session name scoped to a specific device id."""
-    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", device.id).strip("-")
-    return f"remote-{slug}" if slug else "remote-default"
+def parse_display_bounds(raw: str) -> tuple[int, int]:
+    """Extract current rotated screen dimensions from dumpsys window displays / wm size."""
+    cur_match = _CUR_SIZE_RE.search(raw)
+    if cur_match:
+        w, h = int(cur_match.group(1)), int(cur_match.group(2))
+        if w > 0 and h > 0:
+            return w, h
+
+    phys_match = _PHYSICAL_SIZE_RE.search(raw)
+    if phys_match:
+        w, h = int(phys_match.group(1)), int(phys_match.group(2))
+        if w > 0 and h > 0:
+            return w, h
+
+    return 1080, 2340
 
 
-def _target_flags(device: DeviceInfo) -> list[str]:
-    flags = ["--platform", device.platform]
-    if device.platform in {"ios", "apple", "macos"}:
-        flags.extend(["--udid", device.id])
-    else:
-        flags.extend(["--serial", device.id])
-    flags.extend(["--session", session_name_for_device(device)])
-    return flags
-
-
-def build_snapshot_command(bin_path: str, device: DeviceInfo) -> list[str]:
-    """Build interactive JSON snapshot command for a target device."""
-    return [bin_path, "snapshot", "-i", "--json", *_target_flags(device)]
-
-
-def build_ensure_session_command(bin_path: str, device: DeviceInfo) -> list[str]:
-    """Build target-only `open` command to initialize a session without switching apps."""
-    return [bin_path, "open", *_target_flags(device)]
-
-
-def is_session_not_found(stderr: str, stdout: str) -> bool:
-    """Return True when agent-device fails due to missing active session."""
-    combined = f"{stderr}\n{stdout}"
-    return "SESSION_NOT_FOUND" in combined or "No active session" in combined
-
-
-def is_session_bound_mismatch(stderr: str, stdout: str) -> bool:
-    """Return True when a session is bound to a different device or stale port."""
-    combined = f"{stderr}\n{stdout}"
-    return "already bound to" in combined
-
-
-def run_agent_command(
-    bin_path: str,
-    argv: list[str],
-    device: DeviceInfo | None,
-    timeout_sec: float,
-    *,
-    allow_session_recovery: bool = True,
-) -> subprocess.CompletedProcess[str]:
-    """Execute an agent-device CLI command, recovering missing or stale-bound sessions."""
-    env = _subprocess_env(bin_path)
-    flags = subprocess_creation_flags()
-    proc = subprocess.run(
-        prepare_subprocess_argv(argv),
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
-        env=env,
-        creationflags=flags,
-        check=False,
-    )
-    if proc.returncode != 0 and device is not None:
-        mismatch = is_session_bound_mismatch(proc.stderr, proc.stdout)
-        missing = allow_session_recovery and is_session_not_found(proc.stderr, proc.stdout)
-        if mismatch:
-            subprocess.run(
-                prepare_subprocess_argv(
-                    [bin_path, "close", "--session", session_name_for_device(device)]
-                ),
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-                env=env,
-                creationflags=flags,
-                check=False,
-            )
-        if mismatch or missing:
-            open_proc = subprocess.run(
-                prepare_subprocess_argv(build_ensure_session_command(bin_path, device)),
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-                env=env,
-                creationflags=flags,
-                check=False,
-            )
-            if open_proc.returncode == 0:
-                proc = subprocess.run(
-                    prepare_subprocess_argv(argv),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                    env=env,
-                    creationflags=flags,
-                    check=False,
-                )
-    return proc
-
-
-def build_double_tap_command(bin_path: str, x: int, y: int, device: DeviceInfo) -> list[str]:
-    """Build a double-tap press command at dynamic coordinates for 10s video seek."""
-    return [bin_path, "press", str(x), str(y), "--double-tap", *_target_flags(device)]
-
-
-def _extract_valid_rect(node: object) -> tuple[int, int, int, int] | None:
-    if not isinstance(node, dict):
-        return None
-    rect = node.get("rect")
-    if not isinstance(rect, dict):
-        return None
-    x = rect.get("x")
-    y = rect.get("y")
-    w = rect.get("width")
-    h = rect.get("height")
-    if (
-        isinstance(x, (int, float))
-        and isinstance(y, (int, float))
-        and isinstance(w, (int, float))
-        and isinstance(h, (int, float))
-        and w > 0
-        and h > 0
-    ):
-        return (int(x), int(y), int(w), int(h))
-    return None
-
-
-def resolve_seek_point_from_snapshot(raw_json: str, direction: str) -> tuple[int, int]:
-    """Compute left/right double-tap (x, y) from watch_player rect or screen viewport."""
+def resolve_seek_point(width: int, height: int, direction: str) -> tuple[int, int]:
+    """Compute left/right double-tap coordinates for portrait or landscape playback."""
     if direction not in {"back", "forward"}:
         raise ValueError(f"unsupported seek direction: {direction}")
-
     x_ratio = 0.25 if direction == "back" else 0.75
-    fallback = (int(1080 * x_ratio), 398)
-
-    try:
-        payload = json.loads(raw_json)
-    except json.JSONDecodeError:
-        return fallback
-
-    data = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(data, dict):
-        return fallback
-
-    nodes = data.get("nodes")
-    if isinstance(nodes, list):
-        for node in nodes:
-            if not isinstance(node, dict):
-                continue
-            ident = str(node.get("identifier") or "")
-            label = str(node.get("label") or "")
-            if "watch_player" in ident or label in {"동영상 플레이어", "Video player"}:
-                rect = _extract_valid_rect(node)
-                if rect:
-                    rx, ry, rw, rh = rect
-                    return (rx + int(rw * x_ratio), ry + int(rh * 0.5))
-
-    viewport = data.get("viewport")
-    if isinstance(viewport, dict):
-        vw = viewport.get("width")
-        vh = viewport.get("height")
-        if isinstance(vw, (int, float)) and isinstance(vh, (int, float)) and vw > 0 and vh > 0:
-            return (int(vw * x_ratio), int(vh * 0.5))
-
-    return fallback
+    y_ratio = 0.17 if width <= height else 0.50
+    return int(width * x_ratio), int(height * y_ratio)
 
 
-def build_command(bin_path: str, action: RemoteAction, device: DeviceInfo) -> list[str]:
-    """Build an argv list for a single remote control action."""
-    target = _target_flags(device)
+def build_double_tap_command(adb_bin: str, x: int, y: int, device: DeviceInfo) -> list[str]:
+    """Build an adb shell double-tap command without invoking accessibility helpers."""
+    return [adb_bin, "-s", device.id, "shell", f"input tap {x} {y} && input tap {x} {y}"]
 
-    if action.kind == "hardware":
-        if len(action.args) != 1:
-            raise ValueError("hardware action expects 1 key name")
-        return [bin_path, "hardware-button", action.args[0], *target]
 
-    if action.kind == "nav":
-        if len(action.args) != 1 or action.args[0] not in {"back", "home", "app-switcher"}:
-            raise ValueError(f"unsupported nav action: {action.args}")
-        return [bin_path, action.args[0], *target]
+def build_command(adb_bin: str, action: RemoteAction, device: DeviceInfo) -> list[str]:
+    """Build an `adb` argv list for a single remote control action."""
+    base = [adb_bin, "-s", device.id, "shell"]
+
+    if action.kind in {"hardware", "nav"}:
+        if len(action.args) != 1 or action.args[0] not in _KEYEVENTS:
+            raise ValueError(f"unsupported key action: {action.args}")
+        return [*base, "input", "keyevent", _KEYEVENTS[action.args[0]]]
 
     if action.kind == "swipe":
         if len(action.args) != 4:
             raise ValueError("swipe action expects 4 coordinates")
-        return [
-            bin_path,
-            "swipe",
-            *action.args,
-            "--no-post-gesture-stabilization",
-            *target,
-        ]
+        return [*base, "input", "swipe", *action.args, "280"]
 
     if action.kind == "tap":
         if len(action.args) != 2:
             raise ValueError("tap action expects 2 coordinates")
-        return [bin_path, "press", *action.args, *target]
+        return [*base, "input", "tap", *action.args]
 
     if action.kind == "open":
         if len(action.args) != 1:
-            raise ValueError("open action expects 1 package/app id")
-        return [bin_path, "open", action.args[0], *target]
+            raise ValueError("open action expects 1 package name")
+        return [
+            *base,
+            "monkey",
+            "-p",
+            action.args[0],
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "1",
+        ]
 
     raise ValueError(f"unknown action kind: {action.kind}")
 
@@ -343,14 +197,14 @@ class _StopRequest:
 
 
 class CommandQueueWorker(QThread):
-    """Serial background worker executing device discovery and remote actions."""
+    """Serial background worker executing adb discovery and remote actions."""
 
     devices_loaded = pyqtSignal(list, str)
     command_started = pyqtSignal(str)
     command_finished = pyqtSignal(bool, str)
     action_succeeded = pyqtSignal(str)
 
-    def __init__(self, timeout_sec: float = 10.0) -> None:
+    def __init__(self, timeout_sec: float = 8.0) -> None:
         super().__init__()
         self._timeout_sec = timeout_sec
         self._queue: queue.Queue[tuple[RemoteAction, DeviceInfo] | _RefreshRequest | _StopRequest] = (
@@ -381,20 +235,24 @@ class CommandQueueWorker(QThread):
                 action, device = item
                 self._handle_action(action, device)
 
+    def _run_adb(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=self._timeout_sec,
+            creationflags=subprocess_creation_flags(),
+            check=False,
+        )
+
     def _handle_refresh(self) -> None:
-        bin_path = resolve_agent_device_bin()
-        if not bin_path:
-            self.devices_loaded.emit([], "agent-device 실행 파일을 찾지 못함")
+        adb_bin = resolve_adb_bin()
+        if not adb_bin:
+            self.devices_loaded.emit([], "adb 실행 파일을 찾지 못함")
             return
 
         try:
-            proc = run_agent_command(
-                bin_path,
-                [bin_path, "devices", "--json"],
-                None,
-                self._timeout_sec,
-                allow_session_recovery=False,
-            )
+            proc = self._run_adb([adb_bin, "devices", "-l"])
         except (OSError, subprocess.TimeoutExpired) as exc:
             self.devices_loaded.emit([], f"기기 조회 실패: {exc}")
             return
@@ -404,18 +262,13 @@ class CommandQueueWorker(QThread):
             self.devices_loaded.emit([], f"기기 조회 오류: {err}")
             return
 
-        try:
-            devices = parse_devices_json(proc.stdout)
-        except (json.JSONDecodeError, ValueError) as exc:
-            self.devices_loaded.emit([], f"기기 응답 파싱 실패: {exc}")
-            return
-
+        devices = parse_adb_devices(proc.stdout)
         self.devices_loaded.emit(devices, "")
 
     def _handle_action(self, action: RemoteAction, device: DeviceInfo) -> None:
-        bin_path = resolve_agent_device_bin()
-        if not bin_path:
-            self.command_finished.emit(False, "agent-device 실행 파일을 찾지 못함")
+        adb_bin = resolve_adb_bin()
+        if not adb_bin:
+            self.command_finished.emit(False, "adb 실행 파일을 찾지 못함")
             return
 
         self.command_started.emit(action.label)
@@ -423,30 +276,20 @@ class CommandQueueWorker(QThread):
             if action.kind == "seek":
                 if len(action.args) != 1:
                     raise ValueError("seek action expects 1 direction")
-                snap = run_agent_command(
-                    bin_path,
-                    build_snapshot_command(bin_path, device),
-                    device,
-                    self._timeout_sec,
-                    allow_session_recovery=True,
+                display_proc = self._run_adb(
+                    [adb_bin, "-s", device.id, "shell", "dumpsys window displays"]
                 )
-                if snap.returncode != 0:
-                    detail = (snap.stderr or snap.stdout or f"exit {snap.returncode}").strip().splitlines()
-                    msg = detail[0] if detail else f"exit {snap.returncode}"
-                    self.command_finished.emit(False, f"{action.label} 오류: {msg}")
-                    return
-                sx, sy = resolve_seek_point_from_snapshot(snap.stdout, action.args[0])
-                argv = build_double_tap_command(bin_path, sx, sy, device)
+                width, height = (
+                    parse_display_bounds(display_proc.stdout)
+                    if display_proc.returncode == 0
+                    else (1080, 2340)
+                )
+                sx, sy = resolve_seek_point(width, height, action.args[0])
+                argv = build_double_tap_command(adb_bin, sx, sy, device)
             else:
-                argv = build_command(bin_path, action, device)
+                argv = build_command(adb_bin, action, device)
 
-            proc = run_agent_command(
-                bin_path,
-                argv,
-                device,
-                self._timeout_sec,
-                allow_session_recovery=(action.kind != "open"),
-            )
+            proc = self._run_adb(argv)
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             self.command_finished.emit(False, f"{action.label} 실패: {exc}")
             return

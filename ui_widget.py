@@ -490,13 +490,9 @@ class RemoteWindow(QWidget):
     def _on_command_finished(self, ok: bool, msg: str) -> None:
         self.set_status(msg, error=not ok)
 
-    def _on_action_succeeded(self, kind: str) -> None:
+    def _on_action_succeeded(self, _kind: str) -> None:
         if self._media_monitor is not None:
-            allow_snap = kind in {"swipe", "tap", "open", "seek"}
-            QTimer.singleShot(
-                450,
-                lambda s=allow_snap: self._media_monitor.trigger_refresh(allow_snapshot=s),
-            )
+            QTimer.singleShot(450, self._media_monitor.trigger_refresh)
 
     def _on_device_selection_changed(self, _index: int) -> None:
         if self._media_monitor is not None:
@@ -654,7 +650,7 @@ class RemoteTray(QSystemTrayIcon):
     ) -> None:
         super().__init__(icon, window)
         self._window = window
-        self.setToolTip("Phone Remote (agent-device)")
+        self.setToolTip("Phone Remote (adb)")
         self.activated.connect(self._on_activated)
 
         self._menu = QMenu(window)
