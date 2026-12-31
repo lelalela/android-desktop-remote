@@ -357,6 +357,22 @@ class RemoteWindow(QWidget):
         adb_row.addWidget(self._connect_btn)
         root.addLayout(adb_row)
 
+        # Wireless ADB pairing bar (6-digit code only; port is discovered automatically)
+        pair_row = QHBoxLayout()
+        pair_row.setSpacing(4)
+        self._pair_code_input = QLineEdit()
+        self._pair_code_input.setPlaceholderText("페어링 코드 6자리 (포트 자동 탐색)")
+        self._pair_code_input.setMaxLength(8)
+        self._pair_code_input.returnPressed.connect(self.pair_wireless)
+        pair_row.addWidget(self._pair_code_input, 1)
+
+        self._pair_btn = QPushButton("페어링")
+        self._pair_btn.setObjectName("SmallIconBtn")
+        self._pair_btn.setToolTip("폰에 뜬 6자리 페어링 코드만 입력하면 포트를 찾아 페어링 후 자동 연결")
+        self._pair_btn.clicked.connect(self.pair_wireless)
+        pair_row.addWidget(self._pair_btn)
+        root.addLayout(pair_row)
+
         # Now-playing marquee title bar
         self._now_playing = MarqueeLabel()
         root.addWidget(self._now_playing)
@@ -511,6 +527,18 @@ class RemoteWindow(QWidget):
 
     def connect_wireless(self) -> None:
         """Scan wireless debugging ports for entered IP and run `adb connect` asynchronously."""
+        self._start_wireless_task(pairing_code="")
+
+    def pair_wireless(self) -> None:
+        """Discover pairing port, pair using 6-digit code, and connect automatically."""
+        code_text = self._pair_code_input.text().strip()
+        if not code_text:
+            self.set_status("폰에 뜬 6자리 페어링 코드를 입력해", error=True)
+            self._pair_code_input.setFocus()
+            return
+        self._start_wireless_task(pairing_code=code_text)
+
+    def _start_wireless_task(self, *, pairing_code: str) -> None:
         if self._connect_worker_thread is not None and self._connect_worker_thread.isRunning():
             return
         ip_text = self._ip_input.text().strip()
@@ -520,18 +548,33 @@ class RemoteWindow(QWidget):
             return
 
         self._connect_btn.setEnabled(False)
-        self._connect_btn.setText("연결 중...")
-        self.set_status(f"{ip_text} 무선 디버깅 포트 스캔 중...")
+        self._pair_btn.setEnabled(False)
+        if pairing_code:
+            self._pair_btn.setText("페어링 중...")
+            self.set_status(f"{ip_text} 페어링 포트 탐색 중...")
+        else:
+            self._connect_btn.setText("연결 중...")
+            self.set_status(f"{ip_text} 무선 디버깅 포트 스캔 중...")
 
-        thread = WirelessConnectWorker(ip_text)
-        thread.finished_with_result.connect(self._on_wireless_connect_finished)
+        thread = WirelessConnectWorker(ip_text, pairing_code=pairing_code)
+        thread.finished_with_result.connect(
+            lambda ok, msg, norm, paired=bool(pairing_code): self._on_wireless_connect_finished(
+                ok, msg, norm, clear_pair=paired
+            )
+        )
         self._connect_worker_thread = thread
         thread.start()
 
-    def _on_wireless_connect_finished(self, ok: bool, message: str, normalized_ip: str) -> None:
+    def _on_wireless_connect_finished(
+        self, ok: bool, message: str, normalized_ip: str, *, clear_pair: bool = False
+    ) -> None:
         self._connect_btn.setEnabled(True)
         self._connect_btn.setText("무선 연결")
+        self._pair_btn.setEnabled(True)
+        self._pair_btn.setText("페어링")
         if ok:
+            if clear_pair:
+                self._pair_code_input.clear()
             if normalized_ip:
                 self._ip_input.setText(normalized_ip)
                 save_last_ip(normalized_ip)

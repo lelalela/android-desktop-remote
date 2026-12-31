@@ -17,9 +17,12 @@ from adb_connector import (
     find_connected_serial,
     find_stale_serials,
     load_last_ip,
+    pair_and_connect_wireless_adb,
+    parse_mdns_ports,
     parse_nmap_open_ports,
     save_last_ip,
     validate_ip,
+    validate_pairing_code,
 )
 from device_worker import (
     DeviceInfo,
@@ -377,6 +380,8 @@ class WirelessAdbConnectorTests(unittest.TestCase):
                 )
             if argv[1] == "disconnect":
                 return subprocess.CompletedProcess(argv, 0, stdout="disconnected\n", stderr="")
+            if argv[1] == "mdns":
+                return subprocess.CompletedProcess(argv, 0, stdout="List of discovered mdns services\n", stderr="")
             if argv[1] == "connect":
                 return subprocess.CompletedProcess(argv, 0, stdout="connected to 172.30.1.98:39229\n", stderr="")
             if argv[1] == "devices":
@@ -394,7 +399,87 @@ class WirelessAdbConnectorTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("172.30.1.98:39229", msg)
         self.assertEqual(calls[1], ["/usr/bin/adb", "disconnect", "172.30.1.98:34149"])
-        self.assertEqual([c[1] for c in calls], ["devices", "disconnect", "connect", "devices"])
+        self.assertEqual([c[1] for c in calls], ["devices", "disconnect", "mdns", "connect", "devices"])
+
+    def test_connect_wireless_adb_disconnects_timed_out_port(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            if argv[1] == "devices" and len(calls) == 1:
+                return subprocess.CompletedProcess(argv, 0, stdout="List of devices attached\n", stderr="")
+            if argv[1] == "mdns":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            if argv[1] == "connect" and argv[2].endswith(":39507"):
+                raise subprocess.TimeoutExpired(argv, timeout=3.0)
+            if argv[1] == "disconnect":
+                return subprocess.CompletedProcess(argv, 0, stdout="disconnected\n", stderr="")
+            if argv[1] == "connect" and argv[2].endswith(":43099"):
+                return subprocess.CompletedProcess(argv, 0, stdout="connected to 172.30.1.98:43099\n", stderr="")
+            if argv[1] == "devices":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="List of devices attached\n172.30.1.98:43099\tdevice\n", stderr=""
+                )
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+
+        with (
+            patch("adb_connector.subprocess.run", side_effect=fake_run),
+            patch("adb_connector.scan_wireless_adb_ports", return_value=[39507, 43099]),
+        ):
+            ok, msg = connect_wireless_adb("172.30.1.98", adb_bin="/usr/bin/adb")
+
+        self.assertTrue(ok)
+        self.assertIn("172.30.1.98:43099", msg)
+        self.assertIn(["/usr/bin/adb", "disconnect", "172.30.1.98:39507"], calls)
+
+    def test_validate_pairing_code_and_mdns_parser(self) -> None:
+        self.assertEqual(validate_pairing_code(" 340-048 "), "340048")
+        self.assertIsNone(validate_pairing_code("12345"))
+        self.assertIsNone(validate_pairing_code("abcdef"))
+
+        mdns = (
+            "adb-R3CW-1\t_adb-tls-pairing._tcp\t100.114.163.93:45353\n"
+            "adb-R3CW-2\t_adb-tls-connect._tcp\t100.114.163.93:42551\n"
+        )
+        self.assertEqual(parse_mdns_ports(mdns, "100.114.163.93", "_adb-tls-pairing._tcp"), [45353])
+        self.assertEqual(parse_mdns_ports(mdns, "100.114.163.93", "_adb-tls-connect._tcp"), [42551])
+
+    def test_pair_and_connect_wireless_adb_discovers_port_and_connects(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            if argv[1] == "mdns":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            if argv[1] == "pair" and argv[2].endswith(":45353"):
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="Successfully paired to 100.114.163.93:45353\n", stderr=""
+                )
+            if argv[1] == "pair":
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="error: protocol fault")
+            if argv[1] == "devices" and len([c for c in calls if c[1] == "devices"]) == 1:
+                return subprocess.CompletedProcess(argv, 0, stdout="List of devices attached\n", stderr="")
+            if argv[1] == "connect" and argv[2].endswith(":42551"):
+                return subprocess.CompletedProcess(argv, 0, stdout="connected to 100.114.163.93:42551\n", stderr="")
+            if argv[1] == "devices":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="List of devices attached\n100.114.163.93:42551\tdevice\n", stderr=""
+                )
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+
+        with (
+            patch("adb_connector.subprocess.run", side_effect=fake_run),
+            patch("adb_connector.scan_wireless_adb_ports", return_value=[39745, 45353, 42551]),
+        ):
+            ok, msg = pair_and_connect_wireless_adb("100.114.163.93", "340048", adb_bin="/usr/bin/adb")
+
+        self.assertTrue(ok)
+        self.assertIn("45353", msg)
+        self.assertIn("42551", msg)
+        # Ensure connect phase skipped pairing port 45353 and connected on 42551.
+        connect_targets = [c[2] for c in calls if c[1] == "connect"]
+        self.assertNotIn("100.114.163.93:45353", connect_targets)
+        self.assertEqual(connect_targets[-1], "100.114.163.93:42551")
 
 
 if __name__ == "__main__":

@@ -17,6 +17,8 @@ from device_worker import resolve_adb_bin, subprocess_creation_flags
 
 _NMAP_PORT_RE = re.compile(r"^(\d+)/tcp\s+open\b", re.MULTILINE)
 _ADB_DEVICE_LINE_RE = re.compile(r"^(\S+)\s+(device|offline|unauthorized)\b")
+_PAIRING_CODE_RE = re.compile(r"^\d{6}$")
+_MDNS_ENDPOINT_RE = re.compile(r"(\S+)\s+(_adb-tls-(?:pairing|connect)\._tcp)\s+(\S+):(\d+)")
 
 
 def default_state_path() -> Path:
@@ -59,6 +61,29 @@ def validate_ip(raw: str) -> str | None:
         return str(ipaddress.ip_address(cleaned))
     except ValueError:
         return None
+
+
+def validate_pairing_code(raw: str) -> str | None:
+    """Validate a 6-digit Android wireless debugging pairing code."""
+    cleaned = re.sub(r"[\s-]+", "", raw.strip())
+    if _PAIRING_CODE_RE.fullmatch(cleaned):
+        return cleaned
+    return None
+
+
+def parse_mdns_ports(mdns_output: str, ip: str, service_type: str) -> list[int]:
+    """Extract port numbers advertised by `adb mdns services` matching `ip` and `service_type`."""
+    ports: list[int] = []
+    for line in mdns_output.splitlines():
+        match = _MDNS_ENDPOINT_RE.search(line)
+        if not match:
+            continue
+        _name, svc, host, raw_port = match.groups()
+        if svc == service_type and host == ip:
+            port = int(raw_port)
+            if port not in ports:
+                ports.append(port)
+    return ports
 
 
 def extract_ip_from_serial(serial: str) -> str | None:
@@ -165,7 +190,53 @@ def scan_wireless_adb_ports(ip: str) -> list[int]:
     return scan_ports_python(ip)
 
 
-def connect_wireless_adb(ip_raw: str, adb_bin: str | None = None) -> tuple[bool, str]:
+def _safe_disconnect(adb: str, target: str, flags: int) -> None:
+    try:
+        subprocess.run(
+            [adb, "disconnect", target],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            creationflags=flags,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _discover_mdns_ports(adb: str, ip: str, service_type: str, flags: int) -> list[int]:
+    try:
+        proc = subprocess.run(
+            [adb, "mdns", "services"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            creationflags=flags,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return parse_mdns_ports(proc.stdout, ip, service_type)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return []
+
+
+def _merge_candidate_ports(primary: list[int], scanned: list[int], skip: set[int] | None = None) -> list[int]:
+    seen = set(skip or ())
+    merged: list[int] = []
+    for port in (*primary, *scanned):
+        if port not in seen:
+            seen.add(port)
+            merged.append(port)
+    return merged
+
+
+def connect_wireless_adb(
+    ip_raw: str,
+    adb_bin: str | None = None,
+    *,
+    skip_ports: set[int] | None = None,
+) -> tuple[bool, str]:
     """Find open wireless debugging port on `ip_raw` and connect via `adb connect`."""
     ip = validate_ip(ip_raw)
     if not ip:
@@ -194,19 +265,11 @@ def connect_wireless_adb(ip_raw: str, adb_bin: str | None = None) -> tuple[bool,
 
     # Clear stale/offline wireless sessions (exact ip:port) before scanning.
     for stale_serial in find_stale_serials(devices_proc.stdout, ip):
-        try:
-            subprocess.run(
-                [adb, "disconnect", stale_serial],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                creationflags=flags,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        _safe_disconnect(adb, stale_serial, flags)
 
-    ports = scan_wireless_adb_ports(ip)
+    mdns_ports = _discover_mdns_ports(adb, ip, "_adb-tls-connect._tcp", flags)
+    scanned_ports = scan_wireless_adb_ports(ip)
+    ports = _merge_candidate_ports(mdns_ports, scanned_ports, skip=skip_ports)
     if not ports:
         return False, f"{ip}에서 열린 무선 디버깅 포트(30000~49999)를 찾지 못함"
 
@@ -217,11 +280,12 @@ def connect_wireless_adb(ip_raw: str, adb_bin: str | None = None) -> tuple[bool,
                 [adb, "connect", target],
                 capture_output=True,
                 text=True,
-                timeout=6.0,
+                timeout=3.0,
                 creationflags=flags,
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired):
+            _safe_disconnect(adb, target, flags)
             continue
 
         out = f"{conn_proc.stdout}\n{conn_proc.stderr}".lower()
@@ -240,33 +304,81 @@ def connect_wireless_adb(ip_raw: str, adb_bin: str | None = None) -> tuple[bool,
                         return True, f"무선 ADB 연결됨: {target}"
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-                # Disconnect non-responsive offline endpoint so it doesn't linger.
-                try:
-                    subprocess.run(
-                        [adb, "disconnect", target],
-                        capture_output=True,
-                        text=True,
-                        timeout=4.0,
-                        creationflags=flags,
-                        check=False,
-                    )
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
+                _safe_disconnect(adb, target, flags)
 
     tried = ", ".join(str(p) for p in ports)
     return False, f"연결 실패 (발견 포트: {tried}) — 무선 디버깅/페어링 상태 확인"
 
 
+def pair_and_connect_wireless_adb(
+    ip_raw: str,
+    code_raw: str,
+    adb_bin: str | None = None,
+) -> tuple[bool, str]:
+    """Scan for the pairing port on `ip_raw`, run `adb pair`, then connect automatically."""
+    ip = validate_ip(ip_raw)
+    if not ip:
+        return False, "올바른 IP 주소를 입력해 (예: 172.30.1.98)"
+
+    code = validate_pairing_code(code_raw)
+    if not code:
+        return False, "6자리 숫자 페어링 코드를 입력해"
+
+    adb = adb_bin or resolve_adb_bin()
+    if not adb:
+        return False, "adb 실행 파일을 찾지 못함"
+
+    flags = subprocess_creation_flags()
+    mdns_ports = _discover_mdns_ports(adb, ip, "_adb-tls-pairing._tcp", flags)
+    scanned_ports = scan_wireless_adb_ports(ip)
+    ports = _merge_candidate_ports(mdns_ports, scanned_ports)
+    if not ports:
+        return False, f"{ip}에서 열린 페어링 포트를 찾지 못함"
+
+    paired_port: int | None = None
+    for port in ports:
+        target = f"{ip}:{port}"
+        try:
+            pair_proc = subprocess.run(
+                [adb, "pair", target, code],
+                capture_output=True,
+                text=True,
+                timeout=3.5,
+                creationflags=flags,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+
+        out = f"{pair_proc.stdout}\n{pair_proc.stderr}".lower()
+        if pair_proc.returncode == 0 and "successfully paired" in out:
+            paired_port = port
+            break
+
+    if paired_port is None:
+        tried = ", ".join(str(p) for p in ports)
+        return False, f"페어링 실패 (코드 확인, 시도 포트: {tried})"
+
+    ok, conn_msg = connect_wireless_adb(ip, adb_bin=adb, skip_ports={paired_port})
+    if ok:
+        return True, f"페어링({paired_port}) 후 {conn_msg}"
+    return False, f"페어링 성공({ip}:{paired_port}), 연결 실패: {conn_msg}"
+
+
 class WirelessConnectWorker(QThread):
-    """Background thread running wireless ADB port scan and connection."""
+    """Background thread running wireless ADB port scan, optional pairing, and connection."""
 
     finished_with_result = pyqtSignal(bool, str, str)
 
-    def __init__(self, ip_raw: str) -> None:
+    def __init__(self, ip_raw: str, pairing_code: str = "") -> None:
         super().__init__()
         self._ip_raw = ip_raw
+        self._pairing_code = pairing_code
 
     def run(self) -> None:
-        ok, message = connect_wireless_adb(self._ip_raw)
+        if self._pairing_code.strip():
+            ok, message = pair_and_connect_wireless_adb(self._ip_raw, self._pairing_code)
+        else:
+            ok, message = connect_wireless_adb(self._ip_raw)
         normalized = validate_ip(self._ip_raw) or self._ip_raw.strip()
         self.finished_with_result.emit(ok, message, normalized)
